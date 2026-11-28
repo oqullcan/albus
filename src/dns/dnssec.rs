@@ -1,19 +1,4 @@
-//! local DNSSEC chain validation (RRSIG + DNSKEY + DS up to the embedded root trust anchor).
-//!
-//! Scope (honest limits, also summarized in the README options table):
-//! - Positive answers (A/AAAA covered here) are fully chain-validated.
-//! - NSEC denial requires interval/bitmap coverage (FP-18); NSEC3 denials are
-//!   capped at Indeterminate (no hash verification without new crypto deps),
-//!   and NSEC3 closest-encloser completeness is NOT checked.
-//! - Truncated CNAME chains with signed links are Bogus, never silently
-//!   demoted to Insecure (FP-19).
-//! - No RFC 5011 trust-anchor rollover: the compiled-in root KSKs are used.
-//! - DNSSEC signatures themselves are classical (ECDSA/RSA); "post-quantum"
-//!   in albus refers to DoH transport key exchange, not signatures.
-//!
-//! States: Secure (chain verifies), Insecure (unsigned, served as before),
-//! Bogus (cryptographic failure → SERVFAIL, never cached), Indeterminate
-//! (infrastructure error → served with warning, never cached as secure).
+//! Local DNSSEC chain validation (RRSIG + DNSKEY + DS up to the embedded root trust anchor).
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -36,55 +21,33 @@ pub enum DnssecState {
     Indeterminate,
 }
 
-/// Fetch result with proven-Nodata distinguished from failure (island fix):
-/// only a NOERROR response carrying zero matching records proves the RRset
-/// does not exist. Timeouts, SERVFAIL, and parse errors are `Failed` so
-/// callers keep failing closed instead of downgrading on infrastructure errors.
+/// Fetch result: only zero matching records on NOERROR prove Nodata.
 #[derive(Debug, Clone)]
 enum FetchOutcome {
     Found(Vec<Record>),
-    /// NOERROR with no records of the requested type. The authority-section
-    /// denial records (NSEC/NSEC3 plus their RRSIGs) ride along so the caller
-    /// can authenticate the denial instead of taking the resolver's word for it.
+    /// NOERROR with no matching records, carrying denial records.
     Nodata {
         denial: Vec<Record>,
     },
     Failed,
 }
 
-/// Chain verdict with unsigned-delegation (island) distinguished from failure:
-///
-/// - `Secure`: full DS→DNSKEY chain to the trust anchor.
-/// - `InsecureIsland`: the parent provably holds no DS for the zone
-///   (NOERROR + zero DS records), i.e. an unsigned delegation per RFC 4035
-///   §4.2. Served as Insecure, never Bogus.
-/// - `UnsignedUnproven`: the zone really is unsigned, but the only denial the
-///   parent offered was NSEC3 and this crate cannot hash to prove the record
-///   covers the delegation. Distinct from `Fail`, because "unsigned, and I can
-///   prove it" and "I cannot prove anything" must not resolve to the same
-///   verdict: the first is served Insecure, the second is served Bogus, and
-///   conflating them turned every `com.` opt-out name into SERVFAIL.
-///   Served as Indeterminate — AD cleared, never cached as Secure.
-/// - `Fail`: anything undecided (fetch failure, bad digest, broken chain).
+/// Chain verdict: full validation, unsigned island, unproven unsigned, or failure.
 
 /// Outcome of authenticating a delegation-denial proof.
 #[derive(Debug, PartialEq, Eq)]
 enum DenialVerdict {
     /// The parent signed a denial that covers this delegation.
     Authenticated,
-    /// The parent offered only NSEC3, and this crate cannot hash to prove the
-    /// record covers the delegation. The zone is unsigned; we just cannot say
-    /// so with a proof. Kept apart from `Refused` so the caller can answer
-    /// Indeterminate instead of Bogus — otherwise every name in an NSEC3
-    /// opt-out parent (i.e. all of `com.`) would SERVFAIL.
+    /// Only NSEC3 was offered and this crate cannot hash to prove coverage.
     Nsec3Unsupported,
     /// No usable denial: wrong shape, wrong signer, or bad signature.
     Refused,
 }
 
 impl DenialVerdict {
-    /// True only for `Authenticated`, so a denial counts as proven when, and
-    /// only when, the parent signed one that covers this delegation.
+    /// True only for `Authenticated`.
+    #[cfg(test)]
     fn authenticated(&self) -> bool {
         matches!(self, DenialVerdict::Authenticated)
     }
@@ -98,7 +61,7 @@ enum ChainVerdict {
     Fail,
 }
 
-// algorithms we accept signatures from (RSASHA1/NSEC3RSASHA1 excluded)
+// Only strong algorithms are accepted; RSASHA1 and NSEC3RSASHA1 are excluded.
 fn secure_algorithms() -> SupportedAlgorithms {
     SupportedAlgorithms::from_vec(&[
         Algorithm::RSASHA256,
@@ -109,19 +72,13 @@ fn secure_algorithms() -> SupportedAlgorithms {
     ])
 }
 
-// maximum chain depth (name → TLD → root is normally 2-3 DS steps)
+// A normal name → TLD → root chain is only 2-3 DS steps.
 const MAX_CHAIN_DEPTH: usize = 8;
-// cached DNSKEY/DS RRsets live at most this long
 const KEY_CACHE_CAP: Duration = Duration::from_secs(3600);
-/// DNS-02: entry caps are now enforced by bounded eviction, not by clearing the
-/// whole map.
 const KEY_CACHE_CAP_ENTRIES: usize = 512;
 const NEG_CACHE_CAP: usize = 1024;
-// negative verdicts (Bogus/Indeterminate) are remembered briefly so a LAN
-// attacker hammering random names cannot turn every miss into a full
-// upstream chain walk (amplification bound)
+// Brief negative caching bounds upstream work from random-name floods.
 const NEG_CACHE_TTL: Duration = Duration::from_secs(60);
-// CNAME hops followed during validation
 const MAX_CNAME_HOPS: usize = 4;
 
 #[allow(clippy::type_complexity)]
@@ -132,12 +89,7 @@ pub struct DnssecValidator {
     key_cache: Mutex<HashMap<(String, u16), (Vec<Record>, Instant)>>,
     // (qname, qtype) -> (verdict, decided-at); Secure/Insecure live in DnsCache
     neg_cache: Mutex<HashMap<(String, u16), (DnssecState, Instant)>>,
-    /// Test-only: serve `fetch_rrset` from a fixed table instead of the network.
-    ///
-    /// The cache above can only express `Found`, so a delegation proved absent by
-    /// a *signed* denial cannot be staged through it -- and that is exactly the
-    /// case the unsigned-delegation chain logic has to get right. Checked before
-    /// the cache, so a hostile table wins.
+    /// Test-only: serve `fetch_rrset` from a fixed table, checked before the cache.
     #[cfg(test)]
     test_rrsets: Mutex<HashMap<(String, u16), FetchOutcome>>,
 }
@@ -154,9 +106,7 @@ impl DnssecValidator {
         }
     }
 
-    /// Test-only: build a validator anchored to a caller-supplied root key, so a
-    /// chain can be proved secure without the real IANA root KSK (which nobody
-    /// can sign for).
+    /// Test-only: build a validator anchored to a caller-supplied root key.
     #[cfg(test)]
     fn with_anchors(anchors: TrustAnchors) -> Self {
         Self {
@@ -176,15 +126,7 @@ impl DnssecValidator {
         }
     }
 
-    /// W6-01: operator-requested invalidation. Both DNSSEC caches were
-    /// unreachable from every flush path, so a "flushed" resolver could still
-    /// serve a stale Bogus verdict for up to NEG_CACHE_TTL (which `validate`
-    /// short-circuits on, turning a one-shot LAN-attacker stamp into a 60s
-    /// denial that simply out-waits the operator), and could ignore a KSK/DS
-    /// rollover for up to KEY_CACHE_CAP. Only size-triggered eviction ever
-    /// touched them.
-    /// Test-only view of the negative-verdict cache, so a flush can be asserted
-    /// to actually have emptied it rather than merely "not been called".
+    /// Test-only view of the negative-verdict cache.
     #[cfg(test)]
     pub(crate) fn neg_cached(&self, qname: &str, qtype: u16) -> Option<DnssecState> {
         self.neg_lookup(qname, qtype)
@@ -222,12 +164,6 @@ impl DnssecValidator {
             return;
         }
         if let Ok(mut guard) = self.neg_cache.lock() {
-            // DNS-02: the recovery for a full cache used to be a wholesale
-            // clear(), which an attacker-chosen name stream triggers directly —
-            // turning a per-name amortised cost into a per-query one, and wiping
-            // every still-valid verdict an honest query had paid for. Evict only
-            // what is actually expired, and refuse the insert rather than
-            // discarding the cache when nothing is.
             if guard.len() >= NEG_CACHE_CAP {
                 Self::evict_expired(&mut guard, NEG_CACHE_TTL);
             }
@@ -243,9 +179,7 @@ impl DnssecValidator {
         }
     }
 
-    /// Removes entries whose TTL has elapsed, oldest first. Bounded work: one
-    /// pass over the map, no allocation, and the fresh entries an honest query
-    /// paid for survive.
+    /// Remove entries whose TTL has elapsed.
     pub(crate) fn evict_expired<T>(map: &mut HashMap<(String, u16), (T, Instant)>, ttl: Duration) {
         let now = Instant::now();
         map.retain(|_, (_, at)| now.duration_since(*at) < ttl);
@@ -271,10 +205,14 @@ impl DnssecValidator {
 
     fn build_query(name: &Name, rtype: RecordType) -> Vec<u8> {
         use hickory_proto::op::Edns;
-        let mut msg = Message::new(rand_id(), MessageType::Query, OpCode::Query);
+        let id = rand_id();
+        if id == crate::dns::INVALID_QUERY_ID {
+            return Vec::new();
+        }
+        let mut msg = Message::new(id, MessageType::Query, OpCode::Query);
         msg.metadata.recursion_desired = true;
         msg.add_query(Query::query(name.clone(), rtype));
-        // chain queries need DNSSEC records too: set the DO bit
+        // Chain queries need DNSSEC records: set the DO bit.
         let mut edns = Edns::new();
         edns.set_dnssec_ok(true);
         edns.set_max_payload(1232);
@@ -296,7 +234,6 @@ impl DnssecValidator {
 
     fn cache_store(&self, name: &Name, rtype: RecordType, records: Vec<Record>) {
         if let Ok(mut guard) = self.key_cache.lock() {
-            // DNS-02: same wholesale-clear problem as the negative cache.
             if guard.len() >= KEY_CACHE_CAP_ENTRIES {
                 Self::evict_expired(&mut guard, KEY_CACHE_CAP);
             }
@@ -315,7 +252,6 @@ impl DnssecValidator {
         }
     }
 
-    // fetches raw records of (name, type) through our own DoH path
     async fn fetch_rrset(
         &self,
         name: &Name,
@@ -343,31 +279,16 @@ impl DnssecValidator {
             Ok(m) => m,
             Err(_) => return FetchOutcome::Failed,
         };
-        // Only NOERROR with zero matching records is a proven Nodata.
-        // Anything else undecided (SERVFAIL/REFUSED/timeout/parse) stays a
-        // failure so callers fail closed.
+        // Only NOERROR with zero records proves Nodata; otherwise fail closed.
         if msg.response_code != ResponseCode::NoError {
             return FetchOutcome::Failed;
         }
         let mut out = Vec::new();
         let mut matched = false;
-        // Denial candidates are taken from the AUTHORITY section only, and they
-        // are retained rather than reduced to a boolean.
-        //
-        // HANCORE 2026-10: this used to accept an SOA/NSEC/NSEC3 from answers,
-        // authorities OR additionals as a bare `denial_marker` boolean and then
-        // discard the records. Two consequences, both exploitable by a hostile
-        // resolver with no network position:
-        //   * an SOA proved nothing at all about the requested type — it rides
-        //     along in every authoritative Nodata answer — so no NSEC was even
-        //     required to trigger the downgrade;
-        //   * an additional-section record has no relationship to the query, so
-        //     the "proof" could be wholly unrelated to the name being asked.
-        // The marker is now the record set itself, so the caller can verify it.
+        // Denial candidates come only from the AUTHORITY section.
         let mut denial: Vec<Record> = Vec::new();
         for rec in msg.answers.iter() {
-            // keep the requested RRset plus any accompanying RRSIGs (needed to
-            // authenticate it); dropping RRSIGs here silently breaks the chain
+            // Keep accompanying RRSIGs; dropping them breaks authentication.
             if rec.record_type() == RecordType::RRSIG {
                 out.push(rec.clone());
             } else if name_eq(&rec.name, name) && rec.record_type() == rtype {
@@ -391,8 +312,7 @@ impl DnssecValidator {
                     denial.push(rec.clone());
                 }
             }
-            // An NSEC/NSEC3 is the only shape that can *mean* non-existence for
-            // a type. Without one the answer is undecided, so stay fail-closed.
+            // Without an NSEC/NSEC3 the answer is undecided; stay fail-closed.
             let has_denial_record = denial
                 .iter()
                 .any(|r| matches!(r.record_type(), RecordType::NSEC | RecordType::NSEC3));
@@ -405,21 +325,7 @@ impl DnssecValidator {
         FetchOutcome::Found(out)
     }
 
-    /// Authenticates a parent-side proof that `zone` has no DS record, per
-    /// RFC 4035 §5.2.
-    ///
-    /// The proof must be an NSEC at the delegation name whose type bitmap omits
-    /// DS (hickory surfaces that shape as `is_ancestor_delegation`), carrying an
-    /// RRSIG made by the PARENT's key. The parent's own keys have already been
-    /// fetched here; they are themselves chained to the root by the recursion
-    /// that follows, so accepting this proof cannot launder a forged parent.
-    ///
-    /// NSEC3 is deliberately refused. This crate has no NSEC3 hash
-    /// implementation (see the module header), so it cannot prove that an NSEC3
-    /// record actually covers the delegation. Refusing yields
-    /// `ChainVerdict::Fail` -> Indeterminate at the top level, which is served
-    /// with a warning and never cached as Secure — strictly better than the
-    /// unauthenticated Insecure this replaces.
+    /// Authenticate a parent-signed NSEC proof that `zone` has no DS record.
     fn authenticate_denial(
         &self,
         zone: &Name,
@@ -441,60 +347,12 @@ impl DnssecValidator {
             .filter(|r| r.record_type() == RecordType::NSEC3)
             .collect();
 
-        // A mixed NSEC + NSEC3 answer: neither can be said to be the intended
-        // proof, so believe neither.
+        // Mixed NSEC + NSEC3 is ambiguous; believe neither.
         if !nsecs.is_empty() && !nsec3s.is_empty() {
             return DenialVerdict::Refused;
         }
 
-        // ---- NSEC3 path (RFC 5155 §8.5) -------------------------------------
-        //
-        // Not hypothetical: `com.` is NSEC3-signed with opt-out, so a real
-        // insecure delegation such as chatgpt.com is denied with NSEC3 and
-        // nothing else. The first version of this fix refused NSEC3 outright,
-        // which turned every such zone Bogus — SERVFAIL for every client, on a
-        // zone that is genuinely fine.
-        //
-        // What IS verified here, and is not merely the resolver's word:
-        //   * the NSEC3 RRset carries an RRSIG made by the PARENT's key. The
-        //     signature covers the canonical NSEC3 RDATA we already parsed, so
-        //     verifying it needs no hashing implementation;
-        //   * the signer is the parent zone itself;
-        //   * the opt-out flag is set — that flag is the mechanism by which a
-        //     signed parent asserts "delegations under this hash may be
-        //     unsigned", so a plain NSEC3 here would prove nothing about DS.
-        //
-        // KNOWN GAP, deliberately not papered over: this does not recompute the
-        // NSEC3 hash to prove the record actually COVERS this delegation's
-        // next-closer name. Until the closest-encloser walk lands, a hostile
-        // resolver could replay a DIFFERENT validly-signed NSEC3 from the same
-        // parent and have it accepted. That is a far narrower attack than the
-        // defect this replaced — the previous code accepted a bare SOA, which
-        // anyone can fabricate — but it is not zero, and it is the same reason
-        // the answer-path NSEC3 denial is still capped at Indeterminate.
-        //
-        // What is no longer open: the signing key behind this denial must chain
-        // to the trust anchor (see `chain_to_root`), so a resolver cannot forge
-        // the parent key itself.
         if nsecs.is_empty() {
-            // NSEC3 is refused outright, as the doc comment above states.
-            //
-            // It used to be accepted on the strength of "the parent signed an
-            // opt-out NSEC3" and nothing more -- `zone` was never referenced on
-            // that branch, so there was not even a proximity requirement. A
-            // resolver could harvest any opt-out NSEC3 the parent publishes (for
-            // `com.` those are plentiful, that is what opt-out means) and replay
-            // it to turn a genuinely signed zone into Insecure, with its forged
-            // address cached and served.
-            //
-            // Refusing is strictly better than the Insecure it replaces: the
-            // caller turns this into Indeterminate, which clears AD, is served
-            // with a warning, and is never cached as Secure. Actually accepting
-            // NSEC3 needs RFC 5155 §8.4/§8.7 -- closest-encloser and next-closer
-            // hashing, ~150 lines of new SHA-1 cryptography. hickory-proto
-            // exposes the NSEC3 RDATA but no hash-name API, so that is a
-            // deliberate follow-up, not a shortcut: a wrong hash implementation
-            // would make things worse than refusing.
             return DenialVerdict::Nsec3Unsupported;
         }
 
@@ -507,8 +365,7 @@ impl DnssecValidator {
             let RData::DNSSEC(DNSSECRData::NSEC(n)) = &nsec.data else {
                 continue;
             };
-            // The NSEC must sit at the delegation name itself and describe an
-            // insecure delegation: NS present, DS and SOA absent.
+            // The NSEC must be at the delegation name and describe an insecure delegation.
             if !name_eq(&nsec.name, zone) {
                 continue;
             }
@@ -519,9 +376,7 @@ impl DnssecValidator {
                 continue;
             }
             for sig in &sigs {
-                // Verified against the PARENT's keys, and the signer must BE
-                // the parent — a signature by some other zone proves nothing
-                // about this delegation.
+                // The signer must be the parent; other zones prove nothing here.
                 if let Some(signer) =
                     self.verify_rrset(zone, &[(*nsec).clone()], sig, parent_dnskeys, now)
                 {
@@ -556,7 +411,6 @@ impl DnssecValidator {
         keys
     }
 
-    // verifies one RRset against one DNSKEY set; returns the signer zone on success
     fn verify_rrset(
         &self,
         owner: &Name,
@@ -572,25 +426,7 @@ impl DnssecValidator {
         if now < input.sig_inception.get() || now > input.sig_expiration.get() {
             return None;
         }
-        // RFC 4035 §5.3.1: the Signer Name must be the RRset owner, or a
-        // superdomain of it. This is the identity assertion that made every
-        // other gate below meaningless without it.
-        //
-        // Without it, an attacker who owns ONE DNSSEC-signed domain could
-        // authenticate somebody else's records: serve `bank.com A 6.6.6.6`
-        // under a Signer Name of `evilzone.com`, signed with evilzone.com's
-        // genuine private key, and also serve evilzone.com's genuine DNSKEY.
-        // Algorithm matches, key tag matches, signature verifies, and
-        // `chain_to_root` separately proves the key reaches the trust anchor --
-        // yet nothing ever asserted that evilzone.com *contains* bank.com, so
-        // the answer came back Secure and was handed on with AD=1 to any
-        // RFC 6840 trust-ad stub.
-        //
-        // `zone_of` is label-boundary aware, so `notbank.com` does not count as
-        // an ancestor of `bank.com`. The §5.3.2 label test alone would NOT be
-        // enough: for owner `example.com` and signer `a.b.example.com` the
-        // count 2 <= 4 passes. hickory already rejects `num_labels >
-        // fqdn_labels` inside `determine_name`, so that half is covered.
+        // RFC 4035 §5.3.1: signer must be the owner or a superdomain.
         if !input.signer_name.zone_of(owner) {
             return None;
         }
@@ -612,7 +448,6 @@ impl DnssecValidator {
         None
     }
 
-    // authenticates a DNSKEY RRset for `zone` up to the root trust anchor
     async fn chain_to_root(
         &self,
         zone: &Name,
@@ -627,12 +462,7 @@ impl DnssecValidator {
         if keys.is_empty() {
             return ChainVerdict::Fail;
         }
-        // F4: the DNSKEY RRset must carry its own valid RRSIG(DNSKEY) before its
-        // keys are trusted. Nothing verified this, and it is the assumption the
-        // whole chain rests on. It is redundant rather than exploitable — a
-        // non-root key is already bound by the parent-signed DS digest, and the
-        // root case compares key bytes against the compiled-in anchor — so this
-        // asserts the invariant rather than closing an exploit.
+        // The DNSKEY RRset must carry its own valid RRSIG(DNSKEY).
         let dnskey_self_signed = Self::rrsig_records(dnskey_records, RecordType::DNSKEY)
             .iter()
             .any(|sig| {
@@ -668,41 +498,19 @@ impl DnssecValidator {
         let parent_dnskeys = Self::dnskey_records(&parent_keys);
         let now = Self::now_epoch();
 
-        // HANCORE 2026-10: proven DS absence is an unsigned delegation — but
-        // "proven" has to mean authenticated. This used to be
-        // `Nodata => InsecureIsland`, i.e. the resolver's assertion that no DS
-        // exists was taken at face value, which let any resolver that answered
-        // the DS query with NOERROR + a denial-shaped record declare the whole
-        // subtree unsigned and bypass local validation for it. The parent must
-        // now sign the denial.
         let ds_records = match ds_records {
             FetchOutcome::Found(r) => r,
             FetchOutcome::Nodata { denial } => {
                 match self.authenticate_denial(zone, &parent, &denial, &parent_dnskeys, now) {
                     DenialVerdict::Authenticated => {}
-                    // Unsigned, but the only proof offered was NSEC3 and we cannot
-                    // hash to check coverage. NOT a chain failure: calling this Fail
-                    // made every `com.` opt-out name resolve to Bogus, i.e. SERVFAIL,
-                    // where it had previously validated Insecure.
                     DenialVerdict::Nsec3Unsupported => {
                         return ChainVerdict::UnsignedUnproven;
                     }
-                    // Unauthenticated or unverifiable denial: not an island, and not
-                    // a cryptographic contradiction either. Fail closed and let the
-                    // caller report Indeterminate rather than silently demoting.
+                    // Fail closed: an unverifiable denial is neither island nor contradiction.
                     DenialVerdict::Refused => {
                         return ChainVerdict::Fail;
                     }
                 }
-                // HANCORE 2026-10, second report (raised against d481cb8):
-                // `parent_dnskeys` came straight off the wire and the denial was
-                // authenticated against *those* alone. Nothing proved the signing
-                // key belongs to the parent, so a hostile resolver could mint its
-                // own parent DNSKEY, sign its own NSEC with it, and have the whole
-                // subtree declared unsigned -- never touching the root. The
-                // DS-present branch below already recurses for exactly this
-                // reason; the proven-absent branch has to as well, or "the parent
-                // signed it" is the entire trust story.
                 return match Box::pin(self.chain_to_root(
                     &parent,
                     &parent_keys,
@@ -711,16 +519,10 @@ impl DnssecValidator {
                 ))
                 .await
                 {
-                    // Reaches the anchor: the absence is authentic, so this link
-                    // genuinely is the first unsigned one.
                     ChainVerdict::Secure => ChainVerdict::InsecureIsland,
-                    // Parent is itself an island: nothing beneath it is secure.
                     ChainVerdict::InsecureIsland => ChainVerdict::InsecureIsland,
-                    // Propagated: still unsigned, still unproven.
                     ChainVerdict::UnsignedUnproven => ChainVerdict::UnsignedUnproven,
-                    // The signing key does not chain to the root. Either the
-                    // resolver forged the delegation or the chain is genuinely
-                    // broken; both are Fail, never Insecure.
+                    // An unchained signing key is Fail, never Insecure.
                     ChainVerdict::Fail => ChainVerdict::Fail,
                 };
             }
@@ -728,14 +530,8 @@ impl DnssecValidator {
                 return ChainVerdict::Fail;
             }
         };
-        // DS must digest a SEP (flag 257) key; the DS RRset itself must be
-        // signed by the parent keys, whose chain we then recurse into.
+        // The DS must digest a SEP key and be signed by the parent.
         if self.ds_proves_signed_zone(zone, &keys, &ds_records, &parent, &parent_dnskeys, now) {
-            // Propagate island upward: a DS under an unsigned parent proves
-            // nothing, so the subtree is insecure — but it is NOT a
-            // cryptographic contradiction (never Bogus here). The recursion
-            // depends only on parent/parent_keys, never on which DS matched, so
-            // re-running it for another DS/key/sig combination cannot differ.
             return match Box::pin(self.chain_to_root(&parent, &parent_keys, resolver, depth + 1))
                 .await
             {
@@ -748,21 +544,7 @@ impl DnssecValidator {
         ChainVerdict::Fail
     }
 
-    /// Does an authenticated DS prove a signed zone covers `zone`?
-    ///
-    /// Two independent conditions, both required:
-    ///   * the DS digests a SEP key of `zone_keys` (flag 257, matching key tag,
-    ///     algorithm and digest type), and
-    ///   * the DS RRset carries an RRSIG made by `parent` — the RRset *about* a
-    ///     delegation is asserted by the parent, not by the child.
-    ///
-    /// HANCORE 2026-10, third finding: `owner_zone_signed` answered this from the
-    /// mere presence of a resolver-supplied DS record, with no RRSIG check and no
-    /// parent validation, while `chain_to_root` a few hundred lines up required
-    /// both. A hostile resolver could therefore invent a DS at any name and force
-    /// the `Bogus` verdict — never a forged address, but a denial of service on a
-    /// name it does not control. Two paths answering one question with different
-    /// bars is how that survived review, so there is now one answer for both.
+    /// Check that an authenticated DS proves a signed zone covers `zone`.
     fn ds_proves_signed_zone(
         &self,
         zone: &Name,
@@ -804,14 +586,6 @@ impl DnssecValidator {
         })
     }
 
-    // FP-19 follow-up (video.twimg.com 2026-09-23): whether an unsigned link
-    // lives in signed space. Checks DS at the owner name and its parent: a DS at
-    // either proves a signed zone covers the name (stripping → Bogus). No DS at
-    // both (e.g. CDN CNAME in an unsigned zone pointing at a signed target) means
-    // the unsigned link is legitimate cross-zone data (Insecure link, never Bogus
-    // by itself). Fetch failures count as NOT-signed here on purpose: when the
-    // network is down the signed links fail closed to Bogus through their own
-    // fetch/verify path, so the end state stays fail-closed regardless.
     async fn owner_zone_signed(&self, name: &Name, resolver: &DoHResolver) -> bool {
         let mut current = name.clone();
         for _ in 0..2 {
@@ -820,11 +594,6 @@ impl DnssecValidator {
             {
                 let parent = current.base_name();
                 let now = Self::now_epoch();
-                // HANCORE 2026-10: this used to return true on the bare presence
-                // of a resolver-supplied DS. Now the DS has to be authenticated
-                // by the parent AND digest a SEP key of the zone, exactly as in
-                // chain_to_root — see ds_proves_signed_zone for why the two
-                // paths must not diverge.
                 let zone_keys = match self
                     .fetch_rrset(&current, RecordType::DNSKEY, resolver)
                     .await
@@ -832,9 +601,7 @@ impl DnssecValidator {
                     FetchOutcome::Found(r) => Self::dnskey_records(&r),
                     _ => Vec::new(),
                 };
-                // Kept as Records as well: chain_to_root wants the RRset (which may
-                // carry the DNSKEY's own RRSIG), ds_proves_signed_zone wants the
-                // parsed keys.
+                // Keep the raw records too: chain_to_root needs their RRSIGs.
                 let parent_key_records = match self
                     .fetch_rrset(&parent, RecordType::DNSKEY, resolver)
                     .await
@@ -851,12 +618,6 @@ impl DnssecValidator {
                     &parent_keys,
                     now,
                 ) {
-                    // F3: the parent keys above came off the wire. Believing the
-                    // DS means believing they belong to the parent, so require
-                    // that before claiming the zone is signed — the same
-                    // requirement chain_to_root's proven-absent branch already
-                    // enforced. Without it a resolver mints its own parent key,
-                    // signs the DS with it, and forces Bogus on any name.
                     if Box::pin(self.chain_to_root(&parent, &parent_key_records, resolver, 0)).await
                         != ChainVerdict::Fail
                     {
@@ -887,9 +648,7 @@ impl DnssecValidator {
         false
     }
 
-    /// Validates a full DoH response for (qname, qtype). Never panics; all
-    /// error paths are Indeterminate (infrastructure) except cryptographic
-    /// mismatches, which are Bogus.
+    /// Validate a DoH response; infrastructure errors are Indeterminate, crypto mismatches Bogus.
     pub async fn validate(
         &self,
         qname: &str,
@@ -920,10 +679,6 @@ impl DnssecValidator {
         {
             return DnssecState::Indeterminate;
         }
-        // F6: an NSEC can prove a name does not exist, which is not the same claim
-        // as "this zone is signed and this answer is authenticated". On NXDOMAIN
-        // the answer is a denial, so Secure here would hand AD=1 to RFC 6840
-        // consumers for a non-existent name. Remembered for the denial branch.
         let is_nxdomain = msg.response_code == ResponseCode::NXDomain;
         let owner = match Self::owner_name(qname) {
             Some(n) => n,
@@ -932,16 +687,7 @@ impl DnssecValidator {
         let rtype = RecordType::from(qtype);
         let now = Self::now_epoch();
 
-        // gather candidate RRsets: positive answers, else authority denial records.
-        // The bool marks denial candidates: ONLY they go through the FP-18
-        // coverage gate. Positive/chain candidates return Secure on chain
-        // success exactly as before.
         let mut candidates: Vec<(Name, Vec<Record>, RecordType, bool)> = Vec::new();
-        // True when the candidates form a CNAME chain (one or more links plus
-        // the terminal RRset) rather than a single positive answer. Chains must
-        // be authenticated END TO END: returning Secure on the first
-        // chain-verifying link let a genuine signed CNAME authenticate a
-        // substituted terminal address.
         let mut chain_mode = false;
         let mut answer_recs: Vec<Record> = Vec::new();
         for rec in &msg.answers {
@@ -956,24 +702,20 @@ impl DnssecValidator {
         {
             candidates.push((owner.clone(), answer_recs, rtype, false));
         } else if let Some(chain) = cname_chain(&msg.answers, &owner, rtype) {
-            // CNAME chain: every link plus the terminal RRset must verify;
-            // a missing link degrades to insecure (served, never Secure).
+            // Every CNAME link and the terminal RRset must verify.
             chain_mode = true;
             candidates.extend(chain.into_iter().map(|(n, r, t)| (n, r, t, false)));
         } else if answer_recs
             .iter()
             .any(|rec| matches!(&rec.data, RData::DNSSEC(DNSSECRData::RRSIG(_))))
         {
-            // FP-19: signed material in answers that chained to nothing is a
-            // fail-closed Bogus — never silently demote a truncated signed
-            // chain (e.g. hop-cap exceed) to Insecure via the denial path.
+            // Signed answers that chain to nothing are Bogus, never demoted to Insecure.
             debug!(
                 "dnssec: signed answer records without a verifiable chain for {}",
                 owner.to_ascii()
             );
             return DnssecState::Bogus;
         } else {
-            // denial: validate NSEC/NSEC3 RRsets carrying RRSIGs when present
             let mut denial: HashMap<String, (Name, Vec<Record>, RecordType)> = HashMap::new();
             for rec in &msg.authorities {
                 let t = rec.record_type();
@@ -993,32 +735,16 @@ impl DnssecValidator {
                 }
             }
             if candidates.is_empty() {
-                // unsigned denial — insecure, not bogus
                 return DnssecState::Insecure;
             }
         }
 
         let mut saw_insecure = false;
-        // FP-18: coverage-gated denial. Chain-verified but non-covering NSECs
-        // are replayed forgeries for THIS query (skip; Bogus if nothing else
-        // verifies). Interval-only NSECs and all NSEC3s (no hash impl) cap at
-        // Indeterminate — served honestly, never Secure.
         let mut noncovering_signed = false;
         let mut saw_capped = false;
-        // A candidate whose RRSIGs are all present-but-unverifiable is
-        // cryptographic-failure EVIDENCE, not an instant verdict: round-robin
-        // CDN answers mix signature sets, and aborting on the first failing
-        // candidate starves later ones (SERVFAIL roulette). Decided below,
-        // after every candidate had its chance.
         let mut saw_crypto_failure = false;
-        // CNAME-chain completeness: every link AND the terminal RRset must
-        // chain-verify before the answer may be called Secure. Cleared by any
-        // link that does not verify, so a genuine first CNAME can no longer
-        // authenticate a substituted terminal address.
         let mut all_secure = true;
-        // Strict chain rule: if ANY candidate carries RRSIGs, every link must
-        // verify Secure. An unsigned link beside signed links smells like a
-        // stripped signature redirecting qname to another valid signed name.
+        // An unsigned link beside signed ones may be a stripped signature.
         let any_signed = candidates
             .iter()
             .any(|(_, recs, t, _)| !Self::rrsig_records(recs, *t).is_empty());
@@ -1026,11 +752,6 @@ impl DnssecValidator {
             let sigs = Self::rrsig_records(recs, *t);
             if sigs.is_empty() {
                 if any_signed {
-                    // Unsigned link beside signed candidates: stripping OR
-                    // legitimate cross-zone unsigned data (CDN CNAME in an
-                    // unsigned zone pointing at a signed target). Only Bogus
-                    // when the link's own zone is signed (DS at the owner
-                    // name or its parent); otherwise it is an Insecure link.
                     if self.owner_zone_signed(name, resolver).await {
                         debug!(
                             "dnssec: unsigned link in signed zone among signed candidates for {}",
@@ -1048,20 +769,15 @@ impl DnssecValidator {
             }
             let mut rrset_secure = false;
             let mut rrset_island = false;
-            // Signed zone under an unsigned parent we could not prove: capped,
-            // NOT a crypto failure. Tracked per-candidate so the post-loop check
-            // below cannot reclassify it as tampering.
+            // Capped, not a crypto failure; kept per-candidate to avoid reclassification.
             let mut rrset_capped = false;
             for sig in &sigs {
                 let signer = sig.input().signer_name.clone();
-                // fetch the signer's DNSKEY set and try it
                 let dnskey_recs = match self
                     .fetch_rrset(&signer, RecordType::DNSKEY, resolver)
                     .await
                 {
                     FetchOutcome::Found(r) => r,
-                    // Nodata/Failed DNSKEY fetches cannot authenticate: try
-                    // the next signature, fail closed at the end.
                     FetchOutcome::Nodata { .. } | FetchOutcome::Failed => continue,
                 };
                 if self
@@ -1075,14 +791,12 @@ impl DnssecValidator {
                         rrset_secure = true;
                         break;
                     }
-                    // Unsigned delegation above a signed RRset: serve as
-                    // insecure (RFC 4035 §4.2), never Bogus.
+                    // Serve as Insecure (RFC 4035 §4.2), never Bogus.
                     ChainVerdict::InsecureIsland => {
                         rrset_island = true;
                         break;
                     }
-                    // Unsigned parent, but proved only by NSEC3 we cannot verify.
-                    // Served Indeterminate: honest, and AD is cleared.
+                    // Unverifiable NSEC3 denial: Indeterminate with AD cleared.
                     ChainVerdict::UnsignedUnproven => {
                         rrset_capped = true;
                         all_secure = false;
@@ -1092,34 +806,25 @@ impl DnssecValidator {
                 }
             }
             if rrset_island {
-                // Accumulate rather than return: a Bogus link elsewhere in the
-                // chain must still outrank this (Bogus > Insecure).
+                // Accumulate: a Bogus link elsewhere outranks Insecure.
                 saw_insecure = true;
                 all_secure = false;
                 continue;
             }
             if rrset_secure && !is_denial {
                 if !chain_mode {
-                    // Single positive answer: nothing left to authenticate.
                     return DnssecState::Secure;
                 }
-                // CNAME chain: keep going. The terminal RRset (and any
-                // further links) must chain-verify before the whole answer can
-                // be Secure — the verdict is decided after the loop.
+                // Keep going: the verdict is decided after the whole chain is checked.
                 continue;
             }
             if rrset_secure {
-                // FP-18: a valid signature is not enough for denial — it must
-                // actually deny THIS (qname, qtype).
+                // A valid signature must also deny this (qname, qtype).
                 if *t == RecordType::NSEC {
                     if let Some((next, has_qtype, has_cname)) = nsec_shape(recs, rtype) {
                         match nsec_coverage(name, &next, has_qtype, has_cname, &owner, rtype) {
                             NsecCoverage::CoversNodata => {
                                 return if is_nxdomain {
-                                    // A denial proved by a signed NSEC is
-                                    // Indeterminate, not Secure: AD is cleared
-                                    // rather than asserted for a name that does
-                                    // not exist.
                                     DnssecState::Indeterminate
                                 } else {
                                     DnssecState::Secure
@@ -1135,7 +840,6 @@ impl DnssecValidator {
                             }
                         }
                     } else {
-                        // unparseable NSEC shape: cannot prove denial
                         noncovering_signed = true;
                         continue;
                     }
@@ -1146,18 +850,10 @@ impl DnssecValidator {
                 }
             }
             if rrset_capped {
-                // Unsigned parent, but the only denial was an NSEC3 whose
-                // coverage this crate cannot hash to prove. Served Indeterminate:
-                // AD cleared, never cached as Secure. Falling through to the
-                // crypto-failure branch below turned every `com.` opt-out name
-                // into SERVFAIL, which is strictly worse than the Insecure it
-                // replaced.
                 saw_capped = true;
                 continue;
             }
-            // RRSIGs present but none chain-verify: record the cryptographic
-            // failure and keep evaluating — a later candidate may still
-            // authenticate the answer (CDN round-robin shapes). Decided below.
+            // Keep evaluating: a later candidate may still authenticate the answer.
             debug!(
                 "dnssec: RRSIGs present but chain failed for {}",
                 name.to_ascii()
@@ -1167,8 +863,7 @@ impl DnssecValidator {
             continue;
         }
         if noncovering_signed {
-            // chain-valid signatures that deny nothing for this query:
-            // replayed/forged denial material for a different name.
+            // Chain-valid but non-covering denial: replayed material for another name.
             debug!(
                 "dnssec: signed but non-covering denial for {}",
                 owner.to_ascii()
@@ -1176,9 +871,7 @@ impl DnssecValidator {
             return DnssecState::Bogus;
         }
         if saw_crypto_failure {
-            // some RRset carried RRSIGs that verified against nothing while
-            // no other candidate authenticated the answer: tampering or
-            // breakage, fail closed.
+            // No candidate authenticated the answer: fail closed.
             debug!(
                 "dnssec: RRSIGs present but nothing chain-verified for {}",
                 owner.to_ascii()
@@ -1186,7 +879,6 @@ impl DnssecValidator {
             return DnssecState::Bogus;
         }
         if chain_mode && all_secure {
-            // Every CNAME link and the terminal RRset chain-verified.
             debug!(
                 "dnssec: signed CNAME chain fully authenticated for {}",
                 owner.to_ascii()
@@ -1198,10 +890,6 @@ impl DnssecValidator {
             return DnssecState::Indeterminate;
         }
         if saw_insecure {
-            // At least one link (or the terminal) sits in an unsigned zone:
-            // the answer cannot be called Secure (RFC 4035 §4.2 — an
-            // unauthenticated CNAME binds nothing between the queried name and
-            // the address it resolves to). Served, never authenticated.
             DnssecState::Insecure
         } else {
             DnssecState::Indeterminate
@@ -1213,9 +901,7 @@ fn name_eq(a: &Name, b: &Name) -> bool {
     a.to_ascii().to_lowercase() == b.to_ascii().to_lowercase()
 }
 
-// FP-18: RFC 4034 §6.1 canonical DNS name ordering (rightmost-label-first,
-// case-insensitive; shorter sorts first on shared suffix). Used to check
-// NSEC interval coverage so replayed non-covering NSECs cannot yield Secure.
+// RFC 4034 §6.1 canonical DNS name ordering for NSEC interval coverage.
 fn canonical_labels(name: &Name) -> Vec<String> {
     let s = name.to_ascii().to_lowercase();
     let s = s.strip_suffix('.').unwrap_or(&s);
@@ -1249,8 +935,7 @@ enum NsecCoverage {
     NoCover,
 }
 
-// thin adapter: first NSEC RDATA in the candidate RRset → coverage inputs.
-// None when no parseable NSEC is present (caller treats as unproven).
+// Map the first NSEC RDATA to coverage inputs; None means unproven.
 fn nsec_shape(recs: &[Record], qtype: RecordType) -> Option<(Name, bool, bool)> {
     for rec in recs {
         if let RData::DNSSEC(DNSSECRData::NSEC(nsec)) = &rec.data {
@@ -1262,8 +947,7 @@ fn nsec_shape(recs: &[Record], qtype: RecordType) -> Option<(Name, bool, bool)> 
     None
 }
 
-// FP-18: pure coverage decision over primitives (unit-testable without
-// constructing NSEC records). Bitmap/CNAME presence comes from the NSEC RDATA.
+// Pure coverage decision over primitives.
 fn nsec_coverage(
     owner: &Name,
     next: &Name,
@@ -1301,9 +985,7 @@ fn nsec_coverage(
     }
 }
 
-// follows CNAME links present in this response (no extra fetches):
-// returns per-link (owner, records, CNAME) plus the terminal (owner, records,
-// qtype) candidate. Empty when the chain is broken (caller treats as insecure).
+// Enumerate in-response CNAME links plus the terminal RRset.
 fn cname_chain(
     answers: &[Record],
     owner: &Name,
@@ -1312,15 +994,13 @@ fn cname_chain(
     use std::ops::Deref;
     let mut out = Vec::new();
     let mut current = owner.clone();
-    // RRSIGs ride alongside; verification filters by covered type/owner,
-    // so attaching the whole set is safe and simple.
+    // RRSIGs are filtered by covered type/owner during verification.
     let all_sigs: Vec<Record> = answers
         .iter()
         .filter(|r| r.record_type() == RecordType::RRSIG)
         .cloned()
         .collect();
     for _ in 0..MAX_CNAME_HOPS {
-        // terminal RRset present?
         if answers
             .iter()
             .any(|r| r.record_type() == rtype && name_eq(&r.name, &current))
@@ -1334,7 +1014,6 @@ fn cname_chain(
             out.push((current, recs, rtype));
             return Some(out);
         }
-        // next CNAME link for current owner?
         let mut next: Option<(Name, Vec<Record>)> = None;
         for r in answers {
             if r.record_type() == RecordType::CNAME && name_eq(&r.name, &current) {
@@ -1364,9 +1043,6 @@ fn cname_chain(
     None
 }
 
-// Run-4: retired in favor of crate::dns::secure_query_id (OS CSPRNG).
-// All DNS TXIDs — chain queries, ECH queries, canary probes — now share one
-// strength instead of three different ones.
 fn rand_id() -> u16 {
     crate::dns::secure_query_id()
 }
@@ -1381,12 +1057,12 @@ impl Default for DnssecValidator {
     }
 }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use hickory_proto::rr::rdata::A;
 
-    // builds a minimal unsigned A-response wire message (no RRSIGs)
     fn unsigned_a_response() -> (String, u16, Vec<u8>) {
         let mut msg = Message::new(0x1234, MessageType::Response, OpCode::Query);
         msg.metadata.response_code = ResponseCode::NoError;
@@ -1415,8 +1091,7 @@ mod tests {
         assert_eq!(state, DnssecState::Indeterminate);
     }
 
-    // FP-18: canonical ordering (RFC 4034 §6.1) — rightmost-first,
-    // case-insensitive, shorter-first on shared suffix.
+    // Canonical ordering (RFC 4034 §6.1).
     #[test]
     fn test_canonical_cmp_ordering() {
         use std::cmp::Ordering;
@@ -1437,18 +1112,16 @@ mod tests {
             canonical_cmp(&n("a.example."), &n("a.example.")),
             Ordering::Equal
         );
-        // zulu.example > alpha.example at the leftmost differing label
         assert_eq!(
             canonical_cmp(&n("zulu.example."), &n("alpha.example.")),
             Ordering::Greater
         );
     }
 
-    // FP-18: NSEC coverage matrix over primitives (no network, no keys).
+    // NSEC coverage matrix over primitives.
     #[test]
     fn test_nsec_coverage_matrix() {
         let n = |s: &str| Name::from_ascii(s).unwrap();
-        // owner == qname, bitmap lacks qtype → genuine Nodata denial
         assert_eq!(
             nsec_coverage(
                 &n("host.example."),
@@ -1460,7 +1133,6 @@ mod tests {
             ),
             NsecCoverage::CoversNodata
         );
-        // owner == qname but bitmap HAS qtype → denies nothing (replay/wrong RRset)
         assert_eq!(
             nsec_coverage(
                 &n("host.example."),
@@ -1472,7 +1144,6 @@ mod tests {
             ),
             NsecCoverage::NoCover
         );
-        // CNAME at owner for non-CNAME query → server should have returned it
         assert_eq!(
             nsec_coverage(
                 &n("host.example."),
@@ -1484,7 +1155,6 @@ mod tests {
             ),
             NsecCoverage::NoCover
         );
-        // interval brackets qname → NXDOMAIN-shaped, wildcard unproven
         assert_eq!(
             nsec_coverage(
                 &n("a.example."),
@@ -1496,7 +1166,6 @@ mod tests {
             ),
             NsecCoverage::CoversInterval
         );
-        // replayed NSEC from elsewhere in the zone → no cover (the FP-18 kill)
         assert_eq!(
             nsec_coverage(
                 &n("x.example."),
@@ -1508,7 +1177,6 @@ mod tests {
             ),
             NsecCoverage::NoCover
         );
-        // wrap-around at zone end covers
         assert_eq!(
             nsec_coverage(
                 &n("z.example."),
@@ -1522,10 +1190,14 @@ mod tests {
         );
     }
 
-    // builds a DO-bit query with hickory (never hand-rolled wire bytes)
+    // Build a DO-bit query with hickory rather than hand-rolled wire bytes.
     fn doh_query_with_do(name: &str, qtype: RecordType) -> Vec<u8> {
         use hickory_proto::op::Edns;
-        let mut msg = Message::new(rand_id(), MessageType::Query, OpCode::Query);
+        let id = rand_id();
+        if id == crate::dns::INVALID_QUERY_ID {
+            return Vec::new();
+        }
+        let mut msg = Message::new(id, MessageType::Query, OpCode::Query);
         msg.metadata.recursion_desired = true;
         let fqdn = format!("{}.", name.trim_end_matches('.'));
         let owner = Name::from_ascii(&fqdn).unwrap();
@@ -1537,8 +1209,7 @@ mod tests {
         msg.to_vec().unwrap()
     }
 
-    // Run-4: live-network test — excluded from hermetic gates
-    // (`cargo test -- --ignored`), matching the live_* convention.
+    // Live-network test; excluded from hermetic gates.
     #[tokio::test]
     #[ignore]
     async fn test_signed_zone_validates_secure_live() {
@@ -1580,19 +1251,6 @@ mod tests {
         assert_eq!(state, DnssecState::Insecure);
     }
 
-    // Island regression (chatgpt.com 2026-09-23): a signed zone with no DS in
-    // the parent must be SERVED, never Bogus. Live-network — excluded from
-    // hermetic gates like the other live tests.
-    //
-    // This used to assert Insecure. It now asserts Indeterminate, and the
-    // distinction is the whole point of HANCORE's fourth report: `com.` denies
-    // this delegation with an opt-out NSEC3, and this crate cannot hash to prove
-    // the record covers the delegation. Calling it Insecure asserted something we
-    // cannot support; a resolver could have harvested any of `com.`'s opt-out
-    // NSEC3s and replayed it here.
-    //
-    // Indeterminate is the honest verdict and is served: AD is cleared, the answer
-    // is never cached as Secure. `test_optout_nsec3_*` covers the forgery itself.
     #[tokio::test]
     #[ignore]
     async fn test_unsigned_delegation_island_is_served_not_bogus_live() {
@@ -1611,11 +1269,6 @@ mod tests {
         );
     }
 
-    // CDN regression (video.twimg.com 2026-09-23): unsigned CNAME in an
-    // unsigned zone pointing at a signed target must be SERVED (Secure when
-    // the target chain verifies, Insecure otherwise) — never Bogus. Round-
-    // robin CDN shapes vary per query, so assert served-ness, not a fixed
-    // state. Live-network — excluded from hermetic gates.
     #[tokio::test]
     #[ignore]
     async fn test_unsigned_cname_to_signed_target_is_secure_live() {
@@ -1640,7 +1293,6 @@ mod tests {
             .resolve(&q)
             .await
             .expect("live DoH query should succeed");
-        // flip a byte inside the first A-record rdata via parsed message
         let mut msg = Message::from_vec(&resp).expect("response must parse");
         let mut tampered = false;
         for rec in msg.answers.iter_mut() {
@@ -1662,19 +1314,7 @@ mod tests {
         assert_eq!(state, DnssecState::Bogus);
     }
 
-    /// HANCORE regression: a CNAME chain must be authenticated end to end.
-    ///
-    /// `validate_inner` returned `Secure` as soon as the FIRST candidate
-    /// chain-verified, so a genuinely signed first CNAME link was enough to
-    /// authenticate the whole response — later links and, critically, the
-    /// terminal address RRset were never examined. A hostile or compromised
-    /// resolver could therefore keep a real signed CNAME and substitute the
-    /// address it points at; `server.rs` then cached and served it as Secure.
-    ///
-    /// Both assertions come from one live response so the test is
-    /// self-consistent: untampered must be Secure (proving the first link does
-    /// verify, so the case really is a signed chain), and tampering only the
-    /// terminal address must NOT stay Secure.
+    /// A CNAME chain must be authenticated end to end.
     #[tokio::test]
     #[ignore]
     async fn test_tampered_terminal_in_signed_cname_chain_is_not_secure_live() {
@@ -1693,17 +1333,14 @@ mod tests {
             .any(|r| r.record_type() == RecordType::CNAME);
         assert!(has_cname, "fixture must be a CNAME chain");
 
-        // Control: the untampered chain authenticates. Without this the test
-        // could pass for the wrong reason (e.g. chain shape changed, so the
-        // first link never verified at all).
+        // Control: the untampered chain must authenticate.
         assert_eq!(
             v.validate("www.sidn.nl", 1, &resp, &resolver).await,
             DnssecState::Secure,
             "unmodified signed chain must validate Secure"
         );
 
-        // Now substitute only the terminal address, leaving every signature
-        // untouched — exactly what a hostile resolver can do.
+        // Substitute only the terminal address, leaving signatures intact.
         let mut msg = Message::from_vec(&resp).expect("response must parse");
         let mut tampered = false;
         for rec in msg.answers.iter_mut() {
@@ -1730,13 +1367,7 @@ mod tests {
         );
     }
 
-    /// HANCORE regression, multi-link shape: the intermediate links matter too,
-    /// not just the terminal. A real CDN chain (signed apex CNAME into unsigned
-    /// CDN zones) is exactly the shape where an attacker has a genuine signed
-    /// first link to ride on.
-    ///
-    /// Asserts the chain is fully authenticated when untouched, and that
-    /// substituting the terminal address does not stay Secure.
+    /// The terminal of a multi-link chain must not be trusted without verification.
     #[tokio::test]
     #[ignore]
     async fn test_tampered_terminal_in_multihop_cname_chain_is_not_secure_live() {
@@ -1794,11 +1425,7 @@ mod tests {
         );
     }
 
-    /// `cname_chain` must enumerate EVERY link plus the terminal RRset.
-    ///
-    /// This is the enumeration half of the HANCORE fix: the validator can only
-    /// require end-to-end authentication if it actually hands back every hop.
-    /// Pure and hermetic — no crypto, no network.
+    /// `cname_chain` must enumerate every link plus the terminal RRset.
     #[test]
     fn test_cname_chain_enumerates_every_link_and_terminal() {
         use hickory_proto::rr::rdata::CNAME;
@@ -1832,9 +1459,7 @@ mod tests {
         assert!(name_eq(&chain[2].0, &hop2) && chain[2].2 == RecordType::A);
     }
 
-    /// A chain whose terminal RRset is missing must NOT enumerate — the
-    /// validator treats that as a broken chain (FP-19 Bogus), never as a
-    /// verified prefix.
+    /// A chain missing its terminal RRset must not enumerate.
     #[test]
     fn test_cname_chain_rejects_chain_without_terminal() {
         use hickory_proto::rr::rdata::CNAME;
@@ -1846,7 +1471,6 @@ mod tests {
             300,
             RData::CNAME(CNAME(hop1.clone())),
         ));
-        // no terminal A for hop1
         assert!(
             cname_chain(&msg.answers, &owner, RecordType::A).is_none(),
             "chain without a terminal RRset must not enumerate"
@@ -1869,10 +1493,7 @@ mod delegation_denial_tests {
         DnssecValidator::now_epoch()
     }
 
-    /// An NSEC at `owner` advertising `types`. A signed parent uses this shape
-    /// at a delegation name to prove the delegation is insecure: NS present,
-    /// DS and SOA absent (hickory exposes exactly that as
-    /// `is_ancestor_delegation`).
+    /// Build an NSEC at `owner` advertising `types`.
     fn nsec(owner: &str, next: &str, types: &[RecordType]) -> Record {
         let nsec = NSEC::new(next.parse::<Name>().expect("next"), types.iter().copied());
         Record::from_rdata(
@@ -1884,9 +1505,9 @@ mod delegation_denial_tests {
 
     fn dnskey_rec(owner: &str, tag: u16) -> Record {
         let key = hickory_proto::dnssec::rdata::DNSKEY::new(
-            true,  // zone key
-            true,  // SEP
-            false, // not revoked
+            true,
+            true,
+            false,
             PublicKeyBuf::new(vec![0u8; 64], Algorithm::ECDSAP256SHA256),
         );
         let _ = tag;
@@ -1897,8 +1518,7 @@ mod delegation_denial_tests {
         )
     }
 
-    /// An RRSIG whose bytes cannot possibly verify — it exists only so the
-    /// "a denial must be signed" path has a signature present to reject.
+    /// Build an RRSIG that cannot verify, to exercise the signature gate.
     fn unverifiable_rrsig(owner: &str, signer: &str, covers: RecordType) -> Record {
         let input = SigInput {
             type_covered: covers,
@@ -1921,11 +1541,7 @@ mod delegation_denial_tests {
         DnssecValidator::dnskey_records(records)
     }
 
-    /// HANCORE 2026-10, the headline case. A hostile resolver answers the DS
-    /// query with NOERROR + zero DS records plus an NSEC it signs itself (or not
-    /// at all). Accepting that as an insecure delegation is the bypass: on
-    /// unpatched source this was `true`, because the old code only required
-    /// that *some* denial-shaped record be present and never verified it.
+    /// An unauthenticated denial must be refused.
     #[test]
     fn test_unauthenticated_denial_is_refused() {
         let denial = vec![
@@ -1947,7 +1563,7 @@ mod delegation_denial_tests {
         );
     }
 
-    /// A denial with no RRSIG at all is the purest form of the bypass.
+    /// A denial with no signature must be refused.
     #[test]
     fn test_denial_without_any_signature_is_refused() {
         let denial = vec![nsec("example.com.", "aaa.com.", &[RecordType::NS])];
@@ -1988,11 +1604,7 @@ mod delegation_denial_tests {
             .authenticated());
     }
 
-    /// NSEC3-only cannot be evaluated (this crate has no NSEC3 hash
-    /// implementation), so it must be refused rather than believed. The caller
-    /// turns a refusal into Indeterminate: served with a warning, never cached
-    /// as Secure — strictly better than the unauthenticated Insecure this
-    /// replaces.
+    /// NSEC3-only denials cannot be evaluated and must be refused.
     #[test]
     fn test_nsec3_denial_is_refused() {
         let denial = vec![
@@ -2010,8 +1622,7 @@ mod delegation_denial_tests {
             .authenticated());
     }
 
-    /// The NSEC must sit at the delegation name. One for an unrelated name is a
-    /// replay, not a proof about this zone.
+    /// An NSEC at an unrelated name is a replay, not a proof.
     #[test]
     fn test_denial_nsec_must_be_at_the_delegation_name() {
         let denial = vec![
@@ -2029,8 +1640,7 @@ mod delegation_denial_tests {
             .authenticated());
     }
 
-    /// An NSEC whose bitmap advertises DS describes a SIGNED delegation, whose
-    /// absence cannot be proven this way.
+    /// An NSEC advertising DS describes a signed delegation.
     #[test]
     fn test_denial_nsec_claiming_ds_is_refused() {
         let denial = vec![
@@ -2052,14 +1662,10 @@ mod delegation_denial_tests {
             .authenticated());
     }
 
-    /// A well-formed, correctly-placed, correctly-typed denial must be refused
-    /// for exactly one reason: the signature does not verify. This isolates the
-    /// fix to authentication and proves the shape checks are not simply
-    /// rejecting everything.
+    /// A well-formed denial is refused only because its signature fails.
     #[test]
     fn test_shape_is_accepted_and_only_authentication_gates_it() {
-        // Sanity: the fixture really is the insecure-delegation shape, so a
-        // refusal can only come from the signature check.
+        // Sanity: the fixture is the insecure-delegation shape.
         let n = nsec("example.com.", "aaa.com.", &[RecordType::NS]);
         let RData::DNSSEC(DNSSECRData::NSEC(nsec)) = &n.data else {
             panic!("fixture is not an NSEC")
@@ -2088,71 +1694,51 @@ mod delegation_denial_tests {
             .authenticated());
     }
 
-    /// Regression guard on the response-shape half of the fix: the SOA that used
-    /// to stand in for a denial is gone, and the additional section is no
-    /// longer scanned.
+    /// An SOA is not a denial shape and cannot authenticate a delegation.
     #[test]
-    fn test_soa_and_additional_section_are_not_denial_proofs() {
-        let src = include_str!("dnssec.rs");
-        let prod = src
-            .split_once(
-                "
-#[cfg(test)]
-mod delegation_denial_tests",
+    fn test_soa_is_not_a_denial_proof() {
+        use hickory_proto::rr::rdata::SOA;
+
+        let soa = Record::from_rdata(
+            zone("com."),
+            3600,
+            RData::SOA(SOA::new(
+                zone("ns.com."),
+                zone("hostmaster.com."),
+                1,
+                3600,
+                600,
+                86400,
+                60,
+            )),
+        );
+        assert!(
+            nsec_shape(&[soa.clone()], RecordType::DS).is_none(),
+            "an SOA carries no NSEC bitmap, so it cannot be a denial shape"
+        );
+        assert!(
+            !DnssecValidator::new()
+                .authenticate_denial(
+                    &zone("example.com."),
+                    &zone("com."),
+                    &[soa],
+                    &keys(&[dnskey_rec("com.", 1)]),
+                    now()
+                )
+                .authenticated(),
+            "an SOA must never authenticate an insecure delegation"
+        );
+        // Positive control: a genuine NSEC is still recognised as a denial.
+        assert!(
+            nsec_shape(
+                &[nsec("example.com.", "aaa.com.", &[RecordType::NS])],
+                RecordType::DS
             )
-            .map(|(p, _)| p)
-            .unwrap_or(src);
-        let at = prod
-            .find("let mut denial: Vec<Record> = Vec::new();")
-            .expect("denial collection");
-        let block = &prod[at..(at + 1400).min(prod.len())];
-        assert!(
-            !block.contains("msg.additionals"),
-            "the additional section must not be scanned for denial records: {}",
-            block
-        );
-        assert!(
-            !block.contains("RecordType::SOA"),
-            "an SOA must not count as a denial record: {}",
-            block
-        );
-        assert!(
-            block.contains("msg.authorities"),
-            "denial records must come from the authority section: {}",
-            block
+            .is_some()
         );
     }
 
-    /// And `chain_to_root` must route Nodata through the authenticator instead
-    /// of returning InsecureIsland directly.
-    #[test]
-    fn test_chain_does_not_take_nodata_at_face_value() {
-        let src = include_str!("dnssec.rs");
-        let prod = src
-            .split_once(
-                "
-#[cfg(test)]
-mod delegation_denial_tests",
-            )
-            .map(|(p, _)| p)
-            .unwrap_or(src);
-        assert!(
-            !prod.contains("Nodata => return ChainVerdict::InsecureIsland"),
-            "Nodata must no longer be an unconditional insecure delegation"
-        );
-        assert!(
-            prod.contains("self.authenticate_denial(zone, &parent, &denial, &parent_dnskeys, now)"),
-            "chain_to_root must authenticate the denial before declaring an island"
-        );
-    }
-
-    /// A real Ed25519 signing key plus a genuinely valid RRSIG over `owner`'s
-    /// NSEC, made by `signer`. Returns (DNSKEY record, denial, public key).
-    ///
-    /// Every other denial test here uses `unverifiable_rrsig`, which can only ever
-    /// demonstrate a refusal. This is the opposite: it stages a denial that *does*
-    /// authenticate, under a key the test itself controls — the only way to prove
-    /// that a valid signature is not being mistaken for trust.
+    /// Build a genuinely signed NSEC denial under a key the test controls.
     fn signed_denial_by(
         owner: &str,
         next: &str,
@@ -2189,8 +1775,7 @@ mod delegation_denial_tests",
             key_tag,
             signer_name: signer_name.clone(),
         };
-        // The DNSKEY RRset is self-signed too: F4 refuses to chain on a DNSKEY
-        // whose RRset carries no valid RRSIG(DNSKEY).
+        // The DNSKEY RRset is self-signed so chaining can proceed.
         let key_input = SigInput {
             type_covered: RecordType::DNSKEY,
             algorithm: Algorithm::ED25519,
@@ -2217,7 +1802,7 @@ mod delegation_denial_tests",
         )
         .expect("key tbs");
 
-        // One signer, two TBS: the private key is moved in exactly once.
+        // One signer for both TBS; the key is moved in once.
         let sg = DnssecSigner::new(dnskey, Box::new(sk), signer_name, Duration::from_secs(3600));
         let sig = sg.sign(&tbs).expect("sign");
         let key_sig = sg.sign(&key_tbs).expect("sign dnskey");
@@ -2235,15 +1820,7 @@ mod delegation_denial_tests",
         (vec![key_rec, key_sig_rec], vec![nsec_rec, sig_rec], public)
     }
 
-    /// HANCORE 2026-10, second report (raised against d481cb8).
-    ///
-    /// The attack: a hostile resolver answers the DS query with NOERROR + no DS
-    /// records, plus an NSEC it signed with a parent DNSKEY it invented itself.
-    /// That denial verifies against the invented key, so before the fix the whole
-    /// subtree was reported InsecureIsland — and `server.rs` caches and serves
-    /// Insecure answers, so forged address RRsets reach clients as legitimate.
-    /// The signature was never the weak point; the unproven *ownership* of the
-    /// signing key was.
+    /// A forged parent key must not prove an unsigned delegation.
     #[tokio::test]
     async fn test_forged_parent_key_cannot_prove_unsigned_delegation() {
         // Anchored to the real IANA root KSK, which the forged key is not.
@@ -2270,10 +1847,7 @@ mod delegation_denial_tests",
         );
     }
 
-    /// The guard above must not become a blanket refusal: the same denial, under a
-    /// parent key that *is* the trust anchor, is a genuine unsigned delegation and
-    /// has to keep coming back as an island (the `com.` / chatgpt.com shape that
-    /// d481cb8 exists to serve).
+    /// An authentic denial from an anchored parent must still be accepted.
     #[tokio::test]
     async fn test_unsigned_delegation_still_accepted_when_parent_chain_is_secure() {
         use hickory_proto::dnssec::TrustAnchors;
@@ -2302,17 +1876,7 @@ mod delegation_denial_tests",
         );
     }
 
-    /// HANCORE 2026-10, third finding.
-    ///
-    /// `owner_zone_signed` decided "this unsigned CNAME link lives inside a
-    /// signed zone" — and therefore `Bogus` — from the bare presence of a DS
-    /// record in the resolver's answer. No RRSIG, no parent, no digest check,
-    /// while `chain_to_root` a few hundred lines up demanded all three.
-    ///
-    /// A hostile resolver could therefore drop an invented DS at any name it
-    /// liked and force SERVFAIL there. Not a forged address (the verdict is
-    /// Bogus, so nothing is ever served), but a denial of service on names the
-    /// resolver does not control.
+    /// A forged DS must not force a Bogus verdict.
     #[tokio::test]
     async fn test_forged_ds_cannot_force_bogus() {
         use hickory_proto::dnssec::rdata::{DNSSECRData, DS};
@@ -2321,8 +1885,7 @@ mod delegation_denial_tests",
         let v = DnssecValidator::new();
         let resolver = DoHResolver::new("quad9", &[], true).expect("resolver init");
 
-        // A well-formed DS, with nothing backing it: no RRSIG on the RRset, no
-        // parent key, no matching SEP key in the child.
+        // A well-formed DS with no RRSIG, parent key, or matching SEP key.
         let forged_ds = Record::from_rdata(
             zone("victim.test."),
             3600,
@@ -2356,14 +1919,7 @@ mod delegation_denial_tests",
         );
     }
 
-    /// A delegation the root genuinely signed: the DS at `victim.` digests the
-    /// child's SEP key and the root's KSK signs the DS RRset.
-    ///
-    /// The parent is the root so the chain terminates in `matches_anchor` without
-    /// further staged fetches -- which is exactly the step F3 requires. The root's
-    /// DNSKEY RRset comes back self-signed because F4 refuses to chain otherwise.
-    ///
-    /// Returns (child DNSKEY, root DNSKEY RRset, root public key, DS RRset).
+    /// Build a root-signed DS fixture; returns (child key, root RRset, root pubkey, DS RRset).
     fn root_signed_ds() -> (DNSKEY, Vec<Record>, PublicKeyBuf, Vec<Record>) {
         use hickory_proto::dnssec::crypto::Ed25519SigningKey;
         use hickory_proto::dnssec::rdata::{SigInput, DS};
@@ -2407,8 +1963,7 @@ mod delegation_denial_tests",
         };
         let tbs = TBS::from_input(&child_zone, DNSClass::IN, &input, std::iter::once(&ds_rec))
             .expect("tbs");
-        // One signer for both TBS: the private key is moved in exactly once, and
-        // the DNSKEY RRset must be signed by the key it contains.
+        // One signer for both TBS; the key is moved in once.
         let signer = DnssecSigner::new(
             root_dnskey.clone(),
             Box::new(root_key),
@@ -2422,7 +1977,7 @@ mod delegation_denial_tests",
             RData::DNSSEC(DNSSECRData::RRSIG(RRSIG::from_sig(input, ds_sig))),
         );
 
-        // Root DNSKEY RRset, self-signed (F4).
+        // Root DNSKEY RRset, self-signed.
         let key_rec = Record::from_rdata(
             Name::root(),
             3600,
@@ -2481,17 +2036,7 @@ mod delegation_denial_tests",
         v.rrset_for_test(".", RecordType::DNSKEY, FetchOutcome::Found(root_rrset));
     }
 
-    /// F3, the other half of the cbd5da5 fix.
-    ///
-    /// `ds_proves_signed_zone` checks that the parent signed the DS — but the
-    /// parent's keys came straight off the wire and were never chained to the
-    /// root. That is verbatim the defect HANCORE described for `chain_to_root`,
-    /// applied here and left unfixed: a resolver mints its own parent key, signs
-    /// the DS with it, and the name is reported as a signed zone.
-    ///
-    /// The reachable outcome is `Bogus` (SERVFAIL), not a forged address, so this
-    /// is a denial of service rather than data forgery. It is still the same
-    /// question with two different bars, which is exactly what let it survive.
+    /// A DS signed by an unchained parent key must not mark a zone signed.
     #[tokio::test]
     async fn test_forged_parent_key_cannot_mark_zone_signed() {
         let (child, root, root_pub, ds_rrset) = root_signed_ds();
@@ -2508,8 +2053,7 @@ mod delegation_denial_tests",
         let _ = root_pub;
     }
 
-    /// The inverse guard: the same DS, under a parent key that IS the anchor, is
-    /// a real signed delegation and must keep being recognised.
+    /// A DS signed by an anchored parent must still mark the zone signed.
     #[tokio::test]
     async fn test_anchored_parent_ds_still_marks_zone_signed() {
         use hickory_proto::dnssec::TrustAnchors;
@@ -2527,8 +2071,7 @@ mod delegation_denial_tests",
         );
     }
 
-    /// A genuinely valid A-record signature made with a caller-chosen key and a
-    /// caller-chosen Signer Name. Returns (RRSIG, DNSKEY of the signing zone).
+    /// Build a valid A-record signature with a caller-chosen signer; returns (RRSIG, DNSKEY).
     fn signed_a_by(owner: &str, signer: &str) -> (RRSIG, DNSKEY) {
         use hickory_proto::dnssec::crypto::Ed25519SigningKey;
         use hickory_proto::dnssec::rdata::SigInput;
@@ -2567,16 +2110,7 @@ mod delegation_denial_tests",
         (RRSIG::from_sig(input, sig), dnskey)
     }
 
-    /// The attack that made `verify_rrset` unsafe, and the reason it returns a
-    /// signer name at all.
-    ///
-    /// An attacker who owns ONE DNSSEC-signed domain can forge a valid
-    /// signature over somebody else's A record by naming their own zone as the
-    /// Signer Name. Every other gate passes: the signature is real, the key is
-    /// real, and (checked separately by `chain_to_root`) that key chains to the
-    /// root. Nothing asserted that the signing zone *contains* the record.
-    ///
-    /// RFC 4035 §5.3.1: Signer Name must be the owner or a superdomain of it.
+    /// A valid signature from an unrelated Signer Name must be refused.
     #[test]
     fn test_sig_from_unrelated_zone_is_refused() {
         let (rrsig, key) = signed_a_by("bank.com.", "evilzone.com.");
@@ -2594,9 +2128,7 @@ mod delegation_denial_tests",
         );
     }
 
-    /// The inverse guard: a signature from the zone itself, or from an ancestor
-    /// of it, must keep verifying — otherwise every legitimately signed name
-    /// would be rejected.
+    /// A signature from the owner or an ancestor must still verify.
     #[test]
     fn test_sig_from_owner_or_ancestor_still_verifies() {
         use hickory_proto::rr::rdata::A;
@@ -2615,10 +2147,7 @@ mod delegation_denial_tests",
         }
     }
 
-    /// A zone name that merely *ends with* the owner is not an ancestor of it --
-    /// `notbank.com` does not contain `bank.com`. Guarding the ancestor test
-    /// with label boundaries is the whole point of using `is_subdomain_of`
-    /// rather than a string comparison.
+    /// A lookalike suffix (notbank.com) is not an ancestor (bank.com).
     #[test]
     fn test_lookalike_parent_suffix_is_not_an_ancestor() {
         let (rrsig, key) = signed_a_by("bank.com.", "notbank.com.");
@@ -2636,10 +2165,7 @@ mod delegation_denial_tests",
         );
     }
 
-    /// A DNSKEY RRset carrying a valid `RRSIG(DNSKEY)` over itself.
-    ///
-    /// F4 refuses to chain on an unsigned DNSKEY RRset, so every fixture that has
-    /// to reach `matches_anchor` needs one. Returns (RRset, public key).
+    /// Build a self-signed DNSKEY RRset; returns (RRset, public key).
     fn self_signed_dnskey_rrset(owner: &str) -> (Vec<Record>, PublicKeyBuf) {
         use hickory_proto::dnssec::crypto::Ed25519SigningKey;
         use hickory_proto::dnssec::rdata::SigInput;
@@ -2688,8 +2214,7 @@ mod delegation_denial_tests",
         (vec![key_rec, sig_rec], public)
     }
 
-    /// A genuinely valid, opt-out NSEC3 signed by `signer`, at an owner the test
-    /// chooses. Returns (NSEC3 record, RRSIG, parent DNSKEY).
+    /// Build a valid opt-out NSEC3; returns (NSEC3, RRSIG, DNSKEY).
     fn signed_optout_nsec3_by(owner: &str, signer: &str) -> (Record, RRSIG, DNSKEY) {
         use hickory_proto::dnssec::crypto::Ed25519SigningKey;
         use hickory_proto::dnssec::rdata::{SigInput, NSEC3};
@@ -2708,7 +2233,7 @@ mod delegation_denial_tests",
             3600,
             RData::DNSSEC(DNSSECRData::NSEC3(NSEC3::new(
                 Nsec3HashAlgorithm::SHA1,
-                true, // opt-out: this is the flag that makes the code accept it
+                true, // opt-out
                 0,
                 vec![0xAA, 0xBB],
                 vec![0x11; 20],
@@ -2743,21 +2268,10 @@ mod delegation_denial_tests",
         (nsec3_rec, RRSIG::from_sig(input, sig), dnskey)
     }
 
-    /// HANCORE's fourth report, at cbd5da5.
-    ///
-    /// The NSEC3 branch verified that the parent had signed *an* opt-out NSEC3
-    /// and stopped there. It never established that the record covered the
-    /// delegation being asked about -- `zone` was not referenced on that branch
-    /// at all, so there was not even a proximity requirement. A resolver could
-    /// harvest any opt-out NSEC3 from `com.` and replay it for an unrelated name,
-    /// turning a genuinely signed zone into Insecure, with its forged address
-    /// cached and served.
-    ///
-    /// This crate has no NSEC3 hash implementation, so it cannot prove
-    /// coverage. Refusing is the honest verdict: Indeterminate, not Insecure.
+    /// An opt-out NSEC3 without a coverage proof must be refused.
     #[test]
     fn test_optout_nsec3_without_coverage_proof_is_refused() {
-        // Signed by `com.`, but about some entirely unrelated hashed name.
+        // Signed by `com.`, but about an unrelated hashed name.
         let (nsec3_rec, rrsig, parent_key) =
             signed_optout_nsec3_by("A1B2C3D4E5F6.example.", "com.");
 
@@ -2785,11 +2299,7 @@ mod delegation_denial_tests",
         );
     }
 
-    /// And the proof that the refusal is the coverage check rather than a blanket
-    /// ban: the *same* NSEC3, when placed at the delegation's own name, is still
-    /// refused too -- this crate cannot verify coverage at all, so no placement
-    /// is provable. Pinning this stops the refusal from being "fixed" later by
-    /// re-widening the branch without adding the hash.
+    /// NSEC3 is refused at any placement until coverage can be hashed.
     #[test]
     fn test_optout_nsec3_at_delegation_name_is_also_refused() {
         let (nsec3_rec, rrsig, parent_key) = signed_optout_nsec3_by("chatgpt.com.", "com.");
@@ -2816,15 +2326,7 @@ mod delegation_denial_tests",
         );
     }
 
-    /// F4: `chain_to_root` used the DNSKEY RRset's keys without ever checking the
-    /// RRset's own `RRSIG(DNSKEY)`.
-    ///
-    /// Anchored to the very key in the RRset, so the ONLY thing that can reject it
-    /// is the missing signature. That isolates the check from the anchor match.
-    /// Redundant rather than exploitable — a non-root key is already bound by the
-    /// parent-signed DS digest, and the root compares bytes against the compiled-in
-    /// anchor — but it is an unverified assumption under the central trust
-    /// decision, so it is asserted rather than assumed.
+    /// A DNSKEY RRset without its own RRSIG must not be trusted.
     #[tokio::test]
     async fn test_chain_rejects_unsigned_dnskey_rrset() {
         use hickory_proto::dnssec::crypto::Ed25519SigningKey;
@@ -2857,8 +2359,7 @@ mod delegation_denial_tests",
         );
     }
 
-    /// The inverse guard, anchored: a properly self-signed root DNSKEY RRset must
-    /// still chain. Pins that F4 rejects unsigned RRsets, not DNSKEYs.
+    /// A properly self-signed anchored DNSKEY RRset must still chain.
     #[tokio::test]
     async fn test_chain_accepts_self_signed_dnskey_rrset() {
         use hickory_proto::dnssec::TrustAnchors;
@@ -2876,7 +2377,7 @@ mod delegation_denial_tests",
         );
     }
 
-    /// A root DNSKEY RRset signed by its own KSK. Returns (RRset, anchor public key).
+    /// Build a self-signed root DNSKEY RRset; returns (RRset, anchor pubkey).
     fn signed_root_dnskey_rrset() -> (Vec<Record>, PublicKeyBuf) {
         use hickory_proto::dnssec::crypto::Ed25519SigningKey;
         use hickory_proto::dnssec::rdata::SigInput;
@@ -2927,20 +2428,13 @@ mod delegation_denial_tests",
         (vec![key_rec, sig_rec], public)
     }
 
-    /// F6: `nsec_coverage` distinguishes Nodata from an interval bracket, but
-    /// neither says whether the ANSWER was a denial. On NXDOMAIN an NSEC proves
-    /// the name does not exist — a different claim from "this zone is signed and
-    /// this answer is authenticated".
-    ///
-    /// The matrix pins both halves so the check cannot be satisfied by accident:
-    /// the same Nodata shape is Secure at NOERROR and Indeterminate at NXDOMAIN.
+    /// The Nodata shape is Secure at NOERROR and Indeterminate at NXDOMAIN.
     #[test]
     fn test_nodata_coverage_matrix_is_rcode_aware() {
         let (qname, qtype) = ("example.com.", RecordType::A);
         let owner = qname.to_string();
         let next = "aaa.example.com.".to_string();
 
-        // Nodata shape: owner == qname, bitmap lacks A.
         let has_qtype = false;
         let has_cname = false;
         let has_a = |t: RecordType| t == RecordType::A;

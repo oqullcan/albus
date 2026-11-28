@@ -1,9 +1,9 @@
 [package]
 name = "albus"
-version = "2.2.0"
+version = "2.3.0"
 edition = "2021"
 authors = ["oqullcan"]
-description = "Pure Rust DPI bypass and encrypted DNS tool for Linux"
+description = "Pure Rust DPI bypass and encrypted DNS tool for Linux and Windows"
 license = "GPL-3.0"
 
 [dependencies]
@@ -21,8 +21,21 @@ libc = "0.2"
 webpki-roots = "1.0"
 getrandom = "0.2"
 
-[build-dependencies]
+[target.'cfg(target_os = "linux")'.build-dependencies]
 cc = "1.1"
+
+# Windows backend: WinDivert is loaded dynamically at runtime (no import
+# library, no build-time linking) so the GNU and MSVC toolchains both work.
+[target.'cfg(windows)'.dependencies]
+libloading = "0.8"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Threading",
+    "Win32_System_Console",
+    "Win32_System_Services",
+] }
 
 [profile.release]
 opt-level = 3

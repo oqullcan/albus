@@ -479,9 +479,19 @@ Panel {
       upstream = root.mullvadProfile === "standard" ? "mullvad" : "mullvad-" + root.mullvadProfile
     } else if (upstream === "custom") {
       var trimmedUrl = root.customDnsUrl.trim()
-      // backend enforces https-only; refuse http and bare-host input here too
-      if (trimmedUrl === "" || !trimmedUrl.startsWith("https://") || trimmedUrl.length > 256) {
+      // backend enforces https-only; refuse http and bare-host input here too.
+      // Mirror Config::validate(): it splits on commas and trims each entry
+      // before the scheme check. Keep the same prefix test (no strict URL
+      // parse) so trailing-dot hostnames stay valid.
+      if (trimmedUrl === "" || trimmedUrl.length > 256) {
         return { ok: false, reason: "Custom URL must start with https://" }
+      }
+      var urlEntries = trimmedUrl.split(",")
+      for (var ui = 0; ui < urlEntries.length; ui++) {
+        var ue = urlEntries[ui].trim()
+        if (ue !== "" && !ue.startsWith("https://")) {
+          return { ok: false, reason: "Custom URL must start with https://" }
+        }
       }
       upstream = trimmedUrl
     }
@@ -562,6 +572,12 @@ Panel {
         return { ok: false, reason: "Invalid cgroup path (absolute, no .., max 256)" }
       }
       args.push("--cgroup", _cg)
+    }
+
+    // option injection guard: every value after a flag must remain a value,
+    // never a new flag the CLI could parse (or systemd split into an argument).
+    for (var _ai = 3; _ai < args.length; _ai += 2) {
+      if (String(args[_ai]).charAt(0) === "-") return { ok: false, reason: "Value looks like a flag" }
     }
 
     return { ok: true, args: args }

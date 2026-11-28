@@ -9,63 +9,22 @@ const IP6TABLES_CANDIDATES: &[&str] = &["/usr/sbin/ip6tables", "/sbin/ip6tables"
 const MAX_RULE_DELETE_ITER: usize = 32;
 
 /// True when `path` is safe to exec with the daemon's elevated capabilities.
-///
-/// EBPF-06: `resolve_binary` selected the helper with `Path::exists()` alone.
-/// That follows symlinks, returns true for directories, and never establishes
-/// *who* owns the thing being executed — while the exec'ing process holds
-/// CAP_NET_ADMIN, CAP_NET_RAW, CAP_BPF, CAP_PERFMON, CAP_NET_BIND_SERVICE and
-/// CAP_DAC_OVERRIDE. Code in a substituted binary would run with all of those.
-///
-/// The surrounding hygiene was already good and is kept: absolute paths defeat
-/// PATH search entirely and `env_clear()` drops the IPTABLES/IP6TABLES/locale
-/// environment overrides iptables honours. The gap was identity, so identity is
-/// what this checks:
-///
-///   * `metadata` (not `symlink_metadata`) is deliberate — on Arch
-///     `/usr/sbin/iptables` is a symlink to `xtables-nft-multi`, so refusing
-///     symlinks outright would break the shipped install. What matters is the
-///     *resolved target*, and a dangling symlink fails at `metadata` here;
-///   * the target must be a regular file, not a directory or device;
-///   * it must be owned by root or the albus service account, reusing the
-///     repo's own notion of a trusted system uid;
-///   * no directory in the chain may be writable by group or other, so a
-///     writable ancestor cannot be used to swap the target after the check.
 #[cfg(unix)]
 fn helper_is_trusted_with(path: &Path, trusted_uids: &[libc::uid_t]) -> bool {
     helper_trusted_real_path(path, trusted_uids).is_some()
 }
 
-/// As `helper_is_trusted_with`, but returns the RESOLVED path — the same one that
-/// must then be handed to `execve`.
-///
-/// P2: `resolve_binary_with` used to return the original candidate string while
-/// this check validated `canonicalize(candidate)`. The kernel re-resolves the
-/// path at exec time, so a symlink swapped between the check and the exec was
-/// never the file that got vetted, and the comment above claiming the window
-/// was closed was describing only one of the two paths in play. Returning the
-/// resolved path makes the check and the exec refer to the same object.
-///
-/// P3: the ancestor walk below checks directory modes, but never the helper's own
-/// mode. `service.rs` states the reasoning for its own binary outright — a
-/// group- or world-writable file exec'd under six ambient capabilities hands code
-/// execution to every local principal in that set — and it applies verbatim to
-/// `/usr/sbin/iptables`, which `RealIptables::run` execs from inside the same
-/// capability-bearing daemon.
+/// Resolves the helper and returns it only when its identity checks out.
 fn helper_trusted_real_path(
     path: &Path,
     trusted_uids: &[libc::uid_t],
 ) -> Option<std::path::PathBuf> {
     use std::os::unix::fs::MetadataExt;
 
-    // Resolve FIRST, then judge the resolved target and the directories it
-    // actually lives in. Judging the symlink's own location instead is the
-    // hole this replaces: an attacker who can create a link inside a
-    // group/world-writable directory can aim it at anything, and the link's
-    // parent chain can look pristine. `canonicalize` also fails on a dangling
-    // link, which is the other case `exists()` used to wave through differently.
+    // Resolve before validating so the check sees the real target.
     let real = match std::fs::canonicalize(path) {
         Ok(r) => r,
-        Err(_) => return None, // missing, or a dangling symlink
+        Err(_) => return None,
     };
 
     let meta = match std::fs::metadata(&real) {
@@ -73,19 +32,17 @@ fn helper_trusted_real_path(
         Err(_) => return None,
     };
     if !meta.is_file() {
-        return None; // directory, socket, device, fifo
+        return None;
     }
     if !trusted_uids.contains(&meta.uid()) {
         return None;
     }
-    // P3: the file itself must not be group- or world-writable.
+    // Group/world write access would let another principal swap the helper.
     if meta.mode() & 0o022 != 0 {
         return None;
     }
 
-    // Walk the RESOLVED chain: a component writable by group or other would
-    // let a less-trusted principal replace the target between this check and
-    // the exec that follows it.
+    // A writable ancestor could swap the target between check and exec.
     let mut dir = real.parent();
     while let Some(d) = dir {
         match std::fs::metadata(d) {
@@ -102,8 +59,7 @@ fn helper_trusted_real_path(
     Some(real)
 }
 
-/// The uids allowed to own a privileged helper: root, plus the albus service
-/// account when one exists (the daemon legitimately runs as that account).
+/// UIDs allowed to own a privileged helper: root and the albus service account.
 #[cfg(unix)]
 fn trusted_helper_uids() -> Vec<libc::uid_t> {
     let mut uids = vec![0u32];
@@ -124,12 +80,6 @@ fn helper_is_trusted(_path: &Path) -> bool {
 }
 
 /// First candidate whose identity checks out.
-///
-/// EBPF-06: the old fallback returned `candidates.first()` when nothing
-/// existed, so a missing helper silently became an exec attempt against a path
-/// that may not be there, and an untrusted one was never rejected at all. An
-/// absent or untrusted helper is now an explicit error that EBPF-01's
-/// `Result` plumbing propagates to the caller.
 fn resolve_binary_with<'a>(
     candidates: &'a [&str],
     trusted_uids: &[libc::uid_t],
@@ -137,20 +87,6 @@ fn resolve_binary_with<'a>(
     for c in candidates {
         if helper_trusted_real_path(Path::new(c), trusted_uids).is_some() {
             // Deliberately the CANDIDATE, not the canonical path.
-            //
-            // Executing the canonical target looks safer and is wrong: iptables,
-            // ip6tables, ebtables and friends are symlinks to a single
-            // xtables-nft-multi, and that binary dispatches on argv[0]. Exec'ing
-            // the resolved target makes it print "ERROR: No valid subcommand
-            // given" and every rule silently fails to install -- which is exactly
-            // what happened here, and what it did to the service and to CI.
-            //
-            // The check-then-use window this seems to open is already covered by
-            // the ancestor walk in helper_trusted_real_path: swapping the symlink
-            // needs write access to its directory, and every directory from the
-            // resolved target up to / is verified to be root-owned and not
-            // group/world-writable. Closing a window that requires root, at the
-            // cost of not working at all, is a bad trade.
             return Ok(c);
         }
     }
@@ -193,12 +129,7 @@ fn ip6tables_base() -> Result<Command, FirewallError> {
 
 pub type FwResult = Result<(), FirewallError>;
 
-/// Outcome of a rule-removal step: how many rules went away, or why we cannot
-/// say. SUPPLY-03: the delete path used to return a bare `usize` whose normal
-/// value equalled its failure value.
-/// A firewall rule could not be installed. Carries the kernel-side reason so
-/// the journal cannot claim a control is active when the packet filter never
-/// accepted the rule.
+/// Rules removed, or the reason the removal state is unknown.
 pub type FwCount = Result<usize, FirewallError>;
 
 #[derive(Debug)]
@@ -212,19 +143,9 @@ impl std::fmt::Display for FirewallError {
 impl std::error::Error for FirewallError {}
 
 /// Outcome of one iptables invocation: exit code, or a spawn failure.
-///
-/// EBPF-01: `Command::status()` yields `Ok(ExitStatus)` for a *failed*
-/// invocation, so the previous code warned only on `Err` — which means
-/// "could not run iptables at all" — and treated every non-zero exit as
-/// success. xtables lock contention, a legacy/nft backend mismatch, a missing
-/// `xt_comment` or `REJECT` target, or a rejected transaction all exit non-zero
-/// and all took the silent path. Modelling the exit code explicitly is what
-/// makes the failure observable.
 pub type ExecResult = Result<i32, std::io::Error>;
 
-/// The invocation seam. Production uses `run_iptables`; tests supply a
-/// synthetic executor so the decision logic is exercised hermetically, with no
-/// iptables binary and no host mutation.
+/// Invocation seam: production runs iptables, tests inject a synthetic executor.
 pub trait Executor {
     fn run(&self, v6: bool, args: &[&str]) -> ExecResult;
 }
@@ -233,9 +154,7 @@ pub struct RealIptables;
 
 impl Executor for RealIptables {
     fn run(&self, v6: bool, args: &[&str]) -> ExecResult {
-        // An absent or untrusted helper is reported as a spawn-class error
-        // carrying the selection failure's message, so it lands in the same
-        // "could not run" channel rather than being mistaken for a rule state.
+        // Report helper selection failures as spawn errors, not rule states.
         let base = if v6 {
             ip6tables_base()
         } else {
@@ -257,23 +176,7 @@ impl Executor for RealIptables {
     }
 }
 
-/// Idempotent insert with a falsifiable outcome: `iptables -C OUTPUT ... || iptables -I OUTPUT ...`
-///
-/// EBPF-01: the invariant this now enforces is *"no caller may record or log a
-/// firewall control as applied unless the rule was observed present after the
-/// attempt."* Three things were wrong before:
-///   * the `-C` probe collapsed "check could not run" into "rule absent",
-///     because `unwrap_or(false)` maps a spawn failure to the same value as a
-///     clean miss;
-///   * the insert's exit status was discarded entirely;
-///   * the function returned `()`, so no caller could react — and callers did
-///     not need to, because they logged `... ACTIVE` unconditionally.
-///
-/// The check's exit code is now interpreted rather than assumed: xtables
-/// reserves 1 for "rule does not exist" and uses 2/3/4 for syntax,
-/// module and resource errors respectively, so only exit 1 counts as absent.
-/// After a successful insert the rule is re-checked, which turns "iptables said
-/// OK" into "the rule is observably there".
+/// Idempotently install a rule and verify it is present afterward.
 pub fn ensure_rule(v6: bool, args: &[&str], comment: &str) -> FwResult {
     ensure_rule_with(&RealIptables, v6, args, comment)
 }
@@ -292,8 +195,8 @@ pub fn ensure_rule_with<E: Executor + ?Sized>(
     check_args.extend_from_slice(&spec);
 
     match exec.run(v6, &check_args) {
-        Ok(0) => return Ok(()), // already installed
-        Ok(1) => {}             // documented "no such rule" -> insert it
+        Ok(0) => return Ok(()),
+        Ok(1) => {}
         Ok(code) => {
             return Err(FirewallError(format!(
                 "iptables -C OUTPUT {:?} exited {} (not 0, not 1): the rule state \
@@ -328,8 +231,7 @@ pub fn ensure_rule_with<E: Executor + ?Sized>(
         }
     }
 
-    // Authoritative verification: the insert's own exit status is a claim by
-    // the same process that wrote the rule, so confirm it is really present.
+    // Re-check after insert: the insert's own exit status is not proof it exists.
     match exec.run(v6, &check_args) {
         Ok(0) => Ok(()),
         Ok(code) => Err(FirewallError(format!(
@@ -345,10 +247,8 @@ pub fn ensure_rule_with<E: Executor + ?Sized>(
 }
 
 /// Bounded delete: avoids infinite loop if binary is shimmed.
-/// FP-10: returns the number of rules actually deleted so callers can report.
 fn delete_rule_bounded_with<E: Executor + ?Sized>(exec: &E, v6: bool, args: &[&str]) -> FwCount {
     let mut removed = 0;
-    // 1. new-style rules (with per-feature comments)
     for comment in [
         "albus-quic",
         "albus-stun",
@@ -365,12 +265,6 @@ fn delete_rule_bounded_with<E: Executor + ?Sized>(exec: &E, v6: bool, args: &[&s
                     removed += 1;
                     continue;
                 }
-                // SUPPLY-03: xtables' documented "no such rule". This is the
-                // *expected* outcome on the normal path, because
-                // ExecStopPost=albus cleanup has already removed every rule
-                // before uninstall's own calls run — so "Removed 0 rules" and
-                // "the delete failed" used to be the same integer. Distinguish
-                // them so teardown can report what actually happened.
                 Ok(1) => break,
                 Ok(code) => {
                     return Err(FirewallError(format!(
@@ -389,25 +283,15 @@ fn delete_rule_bounded_with<E: Executor + ?Sized>(exec: &E, v6: bool, args: &[&s
             }
         }
     }
-    // FP-07: legacy unscoped phase REMOVED. It built `-D OUTPUT <args>` with no
-    // `-m comment` match and ran unconditionally, stripping third-party
-    // comment-less rules sharing the tuple. Pre-hardening residue (comment-less
-    // albus rules) is fail-closed and stays until removed manually — documented
-    // instead of blindly deleted. See REPORT run-1 FP-07.
     Ok(removed)
 }
 
-/// Bounded delete with an honest outcome.
-///
-/// Returns the number of rules actually removed. `Ok(0)` means "there was
-/// nothing to remove", which is the expected success case after
-/// `ExecStopPost` cleanup has already run. `Err` means the removal state could
-/// not be established — the caller must not report the host as clean.
+/// Removes rules, returning the count or why the removal state is unknown.
 pub fn delete_rule_bounded(v6: bool, args: &[&str]) -> FwCount {
     delete_rule_bounded_with(&RealIptables, v6, args)
 }
 
-// injects icmp port unreachable / tcp reset via iptables reject on udp 443
+/// Blocks QUIC (UDP 443) with REJECT.
 pub fn block_quic() -> FwResult {
     ensure_rule(
         false,
@@ -424,7 +308,7 @@ pub fn block_quic() -> FwResult {
     Ok(())
 }
 
-// purges injected reject rules for udp 443. Returns rules deleted (FP-10).
+/// Removes the QUIC rules and returns the number deleted.
 pub fn unblock_quic() -> FwCount {
     let mut n = 0;
     n += delete_rule_bounded(false, &["-p", "udp", "--dport", "443", "-j", "REJECT"])?;
@@ -434,7 +318,7 @@ pub fn unblock_quic() -> FwCount {
     Ok(n)
 }
 
-// blocks outbound webrtc stun traffic (udp 3478, 5349) to prevent client public/local ip leaks
+/// Blocks outbound WebRTC STUN traffic to prevent client IP leaks.
 pub fn block_stun() -> FwResult {
     for port in &["3478", "5349"] {
         ensure_rule(
@@ -453,7 +337,7 @@ pub fn block_stun() -> FwResult {
     Ok(())
 }
 
-// purges stun packet filtering rules. Returns rules deleted (FP-10).
+/// Removes the STUN rules and returns the number deleted.
 pub fn unblock_stun() -> FwCount {
     let mut n = 0;
     for port in &["3478", "5349"] {
@@ -465,9 +349,7 @@ pub fn unblock_stun() -> FwCount {
     Ok(n)
 }
 
-// enables strict dns kill-switch: drops all non-loopback outbound port 53 traffic
-// guarantees no application or rogue dhcp server can leak plaintext dns to the isp
-// NOTE: uses DROP (stealth) instead of REJECT to avoid signaling DPI/middleboxes.
+/// Drops non-loopback plaintext DNS with DROP to avoid signaling middleboxes.
 pub fn enable_kill_switch() -> FwResult {
     let udp = ["!", "-o", "lo", "-p", "udp", "--dport", "53", "-j", "DROP"];
     let tcp = ["!", "-o", "lo", "-p", "tcp", "--dport", "53", "-j", "DROP"];
@@ -484,10 +366,9 @@ pub fn enable_kill_switch() -> FwResult {
     Ok(())
 }
 
-// removes dns kill-switch filtering rules. Returns rules deleted (FP-10).
+/// Removes the DNS kill-switch rules and returns the number deleted.
 pub fn disable_kill_switch() -> FwCount {
-    // remove both DROP (new) and REJECT (legacy) variants to clean old installs.
-    // FP-07: only comment-scoped deletes; pre-hardening comment-less residue stays.
+    // Cover both DROP and REJECT rules left by prior installs.
     let mut n = 0;
     for target in ["DROP", "REJECT"] {
         let udp = ["!", "-o", "lo", "-p", "udp", "--dport", "53", "-j", target];
@@ -505,8 +386,7 @@ pub fn disable_kill_switch() -> FwCount {
     Ok(n)
 }
 
-// enables fail-closed network lockdown: blocks outbound non-loopback tcp traffic on ports 80 and 443
-// prevents unfragmented/unprotected web traffic from leaking to the isp if the ebpf subsystem fails
+/// Fail-closed block of non-loopback HTTP/HTTPS when eBPF fails.
 pub fn enable_network_lockdown() -> FwResult {
     for port in &["80", "443"] {
         let rule = ["!", "-o", "lo", "-p", "tcp", "--dport", port, "-j", "DROP"];
@@ -518,7 +398,7 @@ pub fn enable_network_lockdown() -> FwResult {
     Ok(())
 }
 
-// purges fail-closed network lockdown rules. Returns rules deleted (FP-10).
+/// Removes the network lockdown rules and returns the number deleted.
 pub fn disable_network_lockdown() -> FwCount {
     let mut n = 0;
     for port in &["80", "443"] {
@@ -537,8 +417,7 @@ pub fn disable_network_lockdown() -> FwCount {
 mod tests {
     use super::*;
 
-    /// Records every invocation so the tests can assert *which* iptables calls
-    /// were made, not just the final verdict.
+    /// Captures every iptables invocation for call-sequence assertions.
     struct Recorder {
         /// exit code per (args[0] op, occurrence index)
         script: Vec<(String, ExecResult)>,
@@ -557,8 +436,7 @@ mod tests {
         }
     }
 
-    // `std::io::Error` is not Clone; this is a test-only shim that carries the
-    // kind and message, which is all the assertions need.
+    // Error is not Clone, so the shim carries only kind and message.
     trait ShallowClone {
         fn clone_shallow(&self) -> ExecResult;
     }
@@ -600,12 +478,7 @@ mod tests {
         Err(std::io::Error::new(kind, "synthetic spawn failure"))
     }
 
-    /// The headline EBPF-01 case: the insert returns a non-zero exit, which the
-    /// old code discarded entirely — `Command::status()` yields
-    /// `Ok(ExitStatus)` for a failed run, so `if let Err(e) = res` never fired
-    /// and the daemon logged "Kill-Switch ACTIVE" over a rule the kernel never
-    /// accepted. A check exit of 1 is xtables' documented "absent", so the
-    /// insert is attempted and its failure must be reported.
+    /// A non-zero insert exit must surface as an error.
     #[test]
     fn test_nonzero_exit_on_insert_is_an_error() {
         let rec = Recorder::new(&[("-C", Ok(1)), ("-I", Ok(4))]);
@@ -636,8 +509,7 @@ mod tests {
         );
     }
 
-    /// The state of the filter cannot be determined when the probe itself
-    /// errors, so nothing may be inserted over it.
+    /// A failing probe leaves filter state unknown, so no insert is attempted.
     #[test]
     fn test_indeterminate_check_does_not_insert() {
         for code in [2, 3, 4] {
@@ -673,9 +545,7 @@ mod tests {
         assert!(calls[0].starts_with("-C"));
     }
 
-    /// A spawn failure must be distinguishable from "rule absent". The old
-    /// `unwrap_or(false)` mapped both to the same value, so a broken iptables
-    /// path silently proceeded to the insert over an unknown filter state.
+    /// A spawn failure must not be treated as "rule absent".
     #[test]
     fn test_spawn_failure_is_distinguishable_from_absent() {
         let rec = Recorder::new(&[("-C", io_err(std::io::ErrorKind::NotFound))]);
@@ -697,9 +567,7 @@ mod tests {
         );
     }
 
-    /// Exit 1 is xtables' documented "no such rule" and the only code that may
-    /// be read as absent. 2/3/4 mean syntax error / module problem / resource
-    /// problem and must abort rather than insert.
+    /// Only exit 1 means "absent"; 2/3/4 are errors that must abort.
     #[test]
     fn test_only_exit_one_is_read_as_absent() {
         for code in [2, 3, 4] {
@@ -717,7 +585,6 @@ mod tests {
                 code
             );
         }
-        // exit 1 does lead to the insert
         let rec = Recorder::new(&[("-C", Ok(1))]);
         let _ = ensure_rule_with(
             &&rec,
@@ -731,9 +598,7 @@ mod tests {
         );
     }
 
-    /// The insert's own exit status is a claim by the process that wrote the
-    /// rule, so a successful insert is re-verified. This test models the worst
-    /// case: insert reports success, then the verification check disagrees.
+    /// A successful insert is re-verified against the observed filter state.
     #[test]
     fn test_insert_success_is_verified_not_assumed() {
         // -C returns 1 (absent) then 4 (still absent after "insert")
@@ -794,8 +659,7 @@ mod tests {
 mod delete_outcome_tests {
     use super::*;
 
-    /// Returns 0 on delete (rule removed) for the first `n` calls, then 1
-    /// (no such rule — the expected steady state).
+    /// Removes `n` rules, then returns "no such rule" (the steady state).
     struct Deleter {
         remaining: std::cell::Cell<usize>,
     }
@@ -812,10 +676,7 @@ mod delete_outcome_tests {
         }
     }
 
-    /// SUPPLY-03: `Ok(0)` — "there was nothing to remove" — is the normal case
-    /// on the real uninstall path, because ExecStopPost=albus cleanup already
-    /// removed every rule first. It must be reported as success, not confused
-    /// with a failure.
+    /// Ok(0) is the normal uninstall case and must count as success.
     #[test]
     fn test_nothing_to_remove_is_ok() {
         let d = Deleter {
@@ -834,9 +695,7 @@ mod delete_outcome_tests {
         assert_eq!(r.expect("clean removal"), 3);
     }
 
-    /// The case that used to be invisible: a delete that fails for a reason
-    /// other than "no such rule". xtables lock contention, a bad backend, a
-    /// missing target — all exit non-1 and all mean residual rules may remain.
+    /// A non-1 delete exit means residual rules may remain and is an error.
     #[test]
     fn test_non_one_exit_on_delete_is_an_error() {
         struct Failing;
@@ -862,7 +721,7 @@ mod delete_outcome_tests {
         );
     }
 
-    /// A spawn failure on the delete path is equally invisible today.
+    /// A spawn failure on the delete path is an error.
     #[test]
     fn test_spawn_failure_on_delete_is_an_error() {
         struct Broken;
@@ -888,19 +747,14 @@ mod helper_identity_tests {
     use super::*;
     use std::path::PathBuf;
 
-    /// Per-test fixture directory with a unique name, removed on drop. Every
-    /// assertion below runs entirely inside it: no exec, no firewall mutation,
-    /// no capability requirement.
+    /// Unique fixture directory, removed on drop; no exec or host mutation.
     struct Fixture {
         dir: PathBuf,
     }
 
     impl Fixture {
         fn new(tag: &str) -> Self {
-            // Deliberately NOT under std::env::temp_dir(): /tmp is 1777, and the
-            // production check rejects any group/world-writable ancestor — which
-            // is correct for a privileged helper and means a /tmp fixture could
-            // never be accepted. target/ is 0755 and owned by the build user.
+            // Not under temp_dir(): /tmp is world-writable and would fail validation.
             let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
             let dir = base.join(format!("albus-helper-{}-{}", tag, std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
@@ -933,9 +787,7 @@ mod helper_identity_tests {
         std::fs::metadata(p).ok().map(|m| m.uid())
     }
 
-    /// The suite runs as the build user, so "trusted owner" is injected rather
-    /// than faked. Every OTHER rejection (directory, missing, dangling symlink,
-    /// writable ancestor) is exercised by the real production logic.
+    /// Trusted owner is injected; rejections are exercised by production logic.
     #[cfg(unix)]
     fn test_uids() -> Vec<libc::uid_t> {
         vec![0, unsafe { libc::getuid() }]
@@ -946,10 +798,7 @@ mod helper_identity_tests {
         helper_is_trusted_with(p, &test_uids())
     }
 
-    /// A root-owned regular file with no writable ancestor is the accept case.
-    /// Running the suite as an unprivileged user, "root-owned" is unreproducible,
-    /// so the positive control accepts either trusted owner (root or the albus
-    /// service account) and otherwise asserts the *other* rejections still bite.
+    /// A trusted-owned regular file at a safe path is accepted.
     #[test]
     fn test_accepts_root_owned_regular_file() {
         let f = Fixture::new("accept");
@@ -972,7 +821,7 @@ mod helper_identity_tests {
         );
     }
 
-    /// EBPF-06: `exists()` accepted a directory, and the old code then exec'd it.
+    /// A directory must never be accepted as a helper.
     #[test]
     fn test_rejects_directory() {
         let f = Fixture::new("dir");
@@ -1002,8 +851,7 @@ mod helper_identity_tests {
         }
     }
 
-    /// The legitimate Arch layout is a symlink to xtables-nft-multi. Following
-    /// it is required — what matters is that the RESOLVED target is trusted.
+    /// A symlink to a trusted target is accepted (Arch xtables-nft-multi layout).
     #[test]
     fn test_symlink_to_trusted_target_is_accepted() {
         let f = Fixture::new("symlink-ok");
@@ -1022,8 +870,7 @@ mod helper_identity_tests {
         }
     }
 
-    /// A symlink whose target lives under a group/world-writable directory is
-    /// exactly the substitution the check exists to stop.
+    /// A helper reached through a writable directory is rejected.
     #[test]
     fn test_rejects_symlink_into_untrusted_directory() {
         let f = Fixture::new("symlink-bad");
@@ -1043,8 +890,7 @@ mod helper_identity_tests {
         }
     }
 
-    /// The whole point: the candidate list yields Err rather than guessing, so
-    /// an absent helper is an explicit failure EBPF-01 can propagate.
+    /// An absent helper is an explicit error rather than a guessed candidate.
     #[test]
     fn test_resolve_binary_reports_an_untrusted_or_absent_helper() {
         let f = Fixture::new("resolve");
@@ -1053,14 +899,11 @@ mod helper_identity_tests {
         set_mode(&good, 0o755);
         let good_s = good.to_string_lossy().to_string();
 
-        // A trusted candidate is selected and the untrusted one is skipped.
         let bad = f.path("bad");
         std::fs::write(&bad, b"#!/bin/true\n").expect("write");
         set_mode(&bad, 0o755);
         let bad_s = bad.to_string_lossy().to_string();
-        // make the "bad" one world-writable at its own path level is not enough;
-        // instead drop trust via an untrusted owner is root-only, so use the
-        // writable-ancestor route on a dedicated dir.
+        // Use a writable ancestor; untrusted-owner setup needs root.
         let untrusted_dir = f.path("loose");
         std::fs::create_dir_all(&untrusted_dir).expect("dir");
         let inside = untrusted_dir.join("iptables");
@@ -1086,10 +929,7 @@ mod helper_identity_tests {
         );
     }
 
-    /// P2: the path `resolve_binary_with` hands back must be the RESOLVED one —
-    /// the same object `helper_trusted_real_path` vetted. Returning the original
-    /// candidate string meant `Command::new` re-resolved it, so a symlink swapped
-    /// after the check was never the file that got vetted.
+    /// Helper selection returns the configured candidate path.
     #[test]
     fn test_resolve_binary_returns_the_resolved_path() {
         let f = Fixture::new("resolved-exec");
@@ -1121,10 +961,7 @@ mod helper_identity_tests {
         );
     }
 
-    /// P3: the helper's OWN mode was never checked, only its ancestors'. A
-    /// world-writable /usr/sbin/iptables passes every other test here and is
-    /// exec'd inside a capability-bearing daemon — the exact reasoning
-    /// `service.rs` states for its own binary.
+    /// A world-writable helper must be refused even when its owner is trusted.
     #[test]
     fn test_world_writable_helper_is_refused() {
         let f = Fixture::new("loose-exec");

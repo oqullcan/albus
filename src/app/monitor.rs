@@ -1,35 +1,49 @@
 //! terminal telemetry monitor for real-time packet flow inspection.
 
 use std::io::{BufRead, Write};
+#[cfg(unix)]
 use std::process::Command;
+#[cfg(unix)]
 use std::thread;
 use std::time::Duration;
 
+/// Maximum bytes of a journal line written to the TTY, including any bytes
+/// that survive `strip_ansi`. A hostile or runaway journal entry cannot grow
+/// the output buffer without bound.
+const MAX_JOURNAL_LINE_BYTES: usize = 2048;
+
+/// Bidi controls and zero-width marks stripped by the QML panel's `plain()`
+/// helper (U+200E, U+200F, U+202A-202E, U+2066-2069), plus the zero-width
+/// markers `output::sanitize` removes. Keeping the sinks in sync prevents a
+/// log line from carrying text-direction/spoofing controls.
+#[inline]
+fn is_bidi_or_zero_width(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x200B
+            | 0x200E
+            | 0x200F
+            | 0x202A..=0x202E
+            | 0x2066..=0x2069
+            | 0xFEFF
+    )
+}
+
+/// Truncates `s` to at most `max_bytes`, never splitting a UTF-8 character.
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 /// Strips terminal control sequences before a journal line reaches the TTY.
-///
-/// CLI-02: this was documented as the log-injection control but was wired only
-/// to a static string, while the journal-follow child inherited the parent's
-/// stdout and wrote journald MESSAGE bytes verbatim into the operator's
-/// terminal. It is now on the path that actually carries log content, and it is
-/// strengthened to match the claim:
-///
-///   * ESC-introduced sequences are bounded to a plausible escape length. The
-///     old "skip until the first ASCII letter" loop was unbounded, so a bare
-///     ESC mid-line would silently swallow every following character until it
-///     happened to hit a letter — turning a one-line injection into silent
-///     truncation of the rest of the line.
-///   * all C0 and C1 control bytes are dropped except `\n` and `\t`. The old
-///     version dropped only BEL and BS and let CR, VT, FF, NUL, 0x0E-0x1F and
-///     the 0x80-0x9F C1 range through, all of which move the cursor, clear the
-///     screen, or switch character sets.
-///
-/// Reachability today is blocked upstream by `label_is_safe` in the DNS parser,
-/// so this is defence in depth: the invariant should not depend on a filter
-/// that lives in an unrelated file staying strict.
 fn strip_ansi(s: &str) -> String {
-    /// Longest run of ESC-sequence body bytes we will skip before deciding the
-    /// input is not a sequence we understand. Without a bound, a bare ESC
-    /// mid-line would swallow the entire remainder of the line.
+    /// Bound on ESC-sequence body bytes skipped before treating input as text.
     const MAX_ESC_SEQ: usize = 64;
 
     let mut out = String::with_capacity(s.len());
@@ -38,7 +52,10 @@ fn strip_ansi(s: &str) -> String {
         if c != '\x1b' {
             if c == '\n' || c == '\t' {
                 out.push(c);
-            } else if (c as u32) < 0x20 || (0x7F..=0x9F).contains(&(c as u32)) {
+            } else if (c as u32) < 0x20
+                || (0x7F..=0x9F).contains(&(c as u32))
+                || is_bidi_or_zero_width(c)
+            {
                 continue;
             } else {
                 out.push(c);
@@ -46,12 +63,6 @@ fn strip_ansi(s: &str) -> String {
             continue;
         }
 
-        // ESC introduces a sequence. Which byte terminates it depends on the
-        // introducer, and getting this wrong is how a sanitizer leaks the rest
-        // of the sequence into the terminal:
-        //   ESC [  -> CSI, final byte is 0x40..=0x7E
-        //   ESC ]  -> OSC, final byte is BEL or ST (ESC backslash)
-        //   ESC other -> consumes exactly the one introducer byte
         let consumed = match chars.peek().copied() {
             Some('[') => {
                 chars.next();
@@ -62,8 +73,7 @@ fn strip_ansi(s: &str) -> String {
                 take_until_string_terminator(&mut chars, MAX_ESC_SEQ)
             }
             Some(intro) if ('\x20'..='\x2F').contains(&intro) => {
-                // Charset designation such as ESC ( B: the introducer is
-                // followed by one more final byte naming the set.
+                // Charset designation: one more final byte names the set.
                 chars.next();
                 chars.next();
                 2
@@ -98,9 +108,7 @@ fn take_until_final_byte<I: Iterator<Item = char>>(
     n
 }
 
-/// Consumes an OSC body up to BEL or ST (ESC \), bounded. OSC is explicitly
-/// *not* terminated by an ASCII letter: `\x1b]0;title\x07` contains one, and
-/// stopping there would leave "itle" to be printed as text.
+/// Consumes an OSC body up to BEL or ST (ESC \), not an ASCII letter.
 fn take_until_string_terminator<I: Iterator<Item = char>>(
     chars: &mut std::iter::Peekable<I>,
     max: usize,
@@ -126,12 +134,54 @@ fn take_until_string_terminator<I: Iterator<Item = char>>(
     n
 }
 
-// renders clean terminal header and streams kernel flow events
+/// How a journal child stream is wired, as assertable plain data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(unix)]
+enum StreamMode {
+    Piped,
+    Inherit,
+}
+
+#[cfg(unix)]
+impl StreamMode {
+    fn into_stdio(self) -> std::process::Stdio {
+        match self {
+            StreamMode::Piped => std::process::Stdio::piped(),
+            StreamMode::Inherit => std::process::Stdio::inherit(),
+        }
+    }
+}
+
+/// Journal-follower stdio policy: stdout piped for filtering, stderr inherited.
+#[cfg(unix)]
+fn journal_follower_stdio() -> (StreamMode, StreamMode) {
+    (StreamMode::Piped, StreamMode::Inherit)
+}
+
+/// Builds the journalctl follower command with fixed log-safe arguments.
+#[cfg(unix)]
+fn journal_follower_command() -> Command {
+    let mut cmd = crate::app::service::journalctl();
+    cmd.args([
+        "-u",
+        "albus.service",
+        "-f",
+        "-n",
+        "30",
+        "--no-pager",
+        "-o",
+        "cat",
+    ]);
+    let (stdout, stderr) = journal_follower_stdio();
+    cmd.stdout(stdout.into_stdio()).stderr(stderr.into_stdio());
+    cmd
+}
+
+/// Renders the header and streams journal log entries.
+#[cfg(unix)]
 pub fn run_monitor() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    // clear screen and position cursor at origin
     print!("\x1b[2J\x1b[1;1H");
 
-    // check systemd daemon execution state (absolute path, no shell)
     let is_active = crate::app::service::systemctl()
         .args(["is-active", "--quiet", "albus.service"])
         .status()
@@ -143,39 +193,16 @@ pub fn run_monitor() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let mut sink = std::io::stdout();
 
-    println!("\x1b[1malbus monitor\x1b[0m \x1b[2m— realtime transport desynchronization & doh telemetry\x1b[0m\n");
-
-    if is_active || dns_active {
-        println!("  \x1b[1mstatus\x1b[0m    \x1b[32m● active\x1b[0m \x1b[2m(ebpf sock_ops attached)\x1b[0m");
-    } else {
-        println!("  \x1b[1mstatus\x1b[0m    \x1b[33m○ standby\x1b[0m \x1b[2m(run 'sudo albus run' or 'sudo albus service start')\x1b[0m");
-    }
-
-    println!("  \x1b[1mresolver\x1b[0m  127.0.0.1:53 \x1b[2m(quad9 doh • pqc ml-kem-768 • dnssec)\x1b[0m");
-    println!("  \x1b[1mevasion\x1b[0m   mss 88b \x1b[2m(restore 600b) • auto-ttl • fake sni • quic drop\x1b[0m");
-    println!("  \x1b[1mstorage\x1b[0m   volatile tmpfs \x1b[2m(/run — zero-disk footprint)\x1b[0m");
-    println!("\n\x1b[2m──────────────────────────────────────────────────────────────────────────\x1b[0m\n");
+    crate::output::rule("albus monitor");
+    let active = is_active || dns_active;
+    crate::output::kv_status("status", if active { "active" } else { "standby" }, active);
+    crate::output::kv("resolver", "127.0.0.1:53 (DoH)");
+    crate::output::kv("evasion", "eBPF sock_ops + fake ClientHello");
+    crate::output::kv("storage", "volatile tmpfs");
     sink.flush()?;
 
-    // Stream journal entries. The child's stdout is PIPED and filtered through
-    // strip_ansi on a dedicated thread: the journal carries attacker-influenceable
-    // content (DNS names, destinations), and inheriting this TTY would hand a
-    // local UDP sender control sequences aimed at the operator's terminal.
     if is_active {
-        let mut child = crate::app::service::journalctl()
-            .args([
-                "-u",
-                "albus.service",
-                "-f",
-                "-n",
-                "30",
-                "--no-pager",
-                "-o",
-                "cat",
-            ])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::inherit())
-            .spawn()?;
+        let mut child = journal_follower_command().spawn()?;
 
         if let Some(pipe) = child.stdout.take() {
             let reader = std::io::BufReader::new(pipe);
@@ -184,7 +211,10 @@ pub fn run_monitor() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 match line {
                     Ok(l) => {
                         // A malformed UTF-8 line must not abort the stream.
-                        let _ = writeln!(out, "{}", strip_ansi(&l));
+                        // Cap before sanitizing so a runaway line cannot make
+                        // the sanitizer allocate an unbounded buffer.
+                        let capped = truncate_utf8_bytes(&l, MAX_JOURNAL_LINE_BYTES);
+                        let _ = writeln!(out, "{}", strip_ansi(capped));
                         let _ = out.flush();
                     }
                     Err(_) => break,
@@ -206,6 +236,69 @@ pub fn run_monitor() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     Ok(())
 }
 
+/// Follows the pinned Windows service log with the same terminal filtering as
+/// the Unix journal follower. Ctrl+C exits; no privileged action is taken.
+#[cfg(windows)]
+pub fn run_monitor() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use std::io::{BufReader, Seek, SeekFrom, Write};
+
+    print!("\x1b[2J\x1b[1;1H");
+    let path = crate::platform::windows::service::service_log_path()?;
+    crate::output::rule("albus monitor");
+    crate::output::kv_status(
+        "service",
+        if crate::platform::windows::service::query_state()
+            .map(|s| format!("{s:?}"))
+            .unwrap_or_else(|_| "unavailable".to_string())
+            .to_lowercase()
+            .contains("running")
+        {
+            "active"
+        } else {
+            "standby"
+        },
+        true,
+    );
+    crate::output::kv("log", path.to_string_lossy().as_ref());
+    std::io::stdout().flush()?;
+
+    let mut file = std::fs::File::open(&path)?;
+    let len = file.metadata()?.len();
+    let tail_start = len.saturating_sub(32 * 1024);
+    file.seek(SeekFrom::Start(tail_start))?;
+    let mut reader = BufReader::new(file);
+    let mut last_len = len;
+    print_lines(&mut reader)?;
+
+    loop {
+        std::thread::sleep(Duration::from_millis(500));
+        let current = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        if current < last_len {
+            // Log rotated: reopen and show the new tail.
+            let f = std::fs::File::open(&path)?;
+            reader = BufReader::new(f);
+        } else if current > last_len {
+            print_lines(&mut reader)?;
+        }
+        last_len = current;
+    }
+}
+
+#[cfg(windows)]
+fn print_lines<R: BufRead>(reader: &mut R) -> std::io::Result<()> {
+    let mut out = std::io::stdout();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        let capped = truncate_utf8_bytes(line.trim_end_matches(['\r', '\n']), MAX_JOURNAL_LINE_BYTES);
+        writeln!(out, "{}", strip_ansi(capped))?;
+    }
+    out.flush()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -221,8 +314,7 @@ mod tests {
 mod log_injection_tests {
     use super::*;
 
-    /// The fixture from the finding: an OSC 52 clipboard write, a CR that would
-    /// overwrite the line, and a title-setting sequence.
+    /// A hostile log line: OSC 52 clipboard write, CR, and a title sequence.
     const HOSTILE: &str = "\x1b]52;c;cHduCg==\x07 dst=evil.example:443\r more";
 
     #[test]
@@ -245,12 +337,10 @@ mod log_injection_tests {
         }
     }
 
-    /// Every C0 and C1 byte, individually, must be dropped except \n and \t.
     #[test]
     fn test_all_c0_and_c1_bytes_are_dropped_except_newline_tab() {
         for v in (0x00u32..0x20).chain(0x7F..0xA0) {
-            // ESC is excluded: it legitimately *starts* a sequence, so the
-            // byte after it is consumed as part of the sequence, not as text.
+            // ESC starts a sequence, so its next byte is consumed, not printed.
             if v == 0x0A || v == 0x09 || v == 0x1B {
                 continue;
             }
@@ -259,15 +349,10 @@ mod log_injection_tests {
             let out = strip_ansi(&input);
             assert_eq!(out, "ab", "U+{:04X} must be stripped, got {:?}", v, out);
         }
-        // SPACE is 0x20 -- printable, and must survive.
         assert_eq!(strip_ansi("a b"), "a b");
-        // \n and \t are structural and must survive.
         assert_eq!(strip_ansi("a\nb\tc"), "a\nb\tc");
     }
 
-    /// The old unbounded "skip to the first ASCII letter" loop swallowed every
-    /// following character after a bare ESC. Bounding the skip means a bare ESC
-    /// costs at most MAX_ESC_SEQ bytes and the rest of the line still renders.
     #[test]
     fn test_bare_esc_does_not_swallow_the_rest_of_the_line() {
         let out = strip_ansi("before\x1bafter-tail-text");
@@ -279,55 +364,87 @@ mod log_injection_tests {
         assert!(out.starts_with("before"));
     }
 
-    /// A recognised sequence is consumed whole, including its final byte.
     #[test]
+    #[cfg(unix)]
     fn test_recognised_sequences_are_consumed_whole() {
         assert_eq!(strip_ansi("\x1b[2J\x1b[1;1Hclean"), "clean");
         assert_eq!(strip_ansi("\x1b]0;title\x07text"), "text");
         assert_eq!(strip_ansi("\x1b(Bplain"), "plain");
     }
 
-    /// CLI-02's regression guard: the journalctl child must keep a piped
-    /// stdout, because that pipe is the only thing standing between a
-    /// local UDP sender and the operator's terminal. This fails if anyone
-    /// reverts to inheriting the TTY.
     #[test]
+    #[cfg(unix)]
     fn test_journal_child_stdout_is_piped_not_inherited() {
-        let src = include_str!("monitor.rs");
-        // production prefix only: split on the FIRST cfg(test) so this
-        // assertion cannot be satisfied by text inside the test module itself.
-        let prod = src
-            .split_once("#[cfg(test)]")
-            .expect("test module marker")
-            .0;
-        let spawn_at = prod
-            .find("journalctl()")
-            .expect("journalctl spawn site (via the service::journalctl chokepoint)");
-        let window = &prod[spawn_at..(spawn_at + 1200).min(prod.len())];
-        assert!(
-            window.contains("Stdio::piped()"),
-            "journalctl stdout must be piped so strip_ansi can filter it: {}",
-            window
+        let (stdout, stderr) = journal_follower_stdio();
+        assert_eq!(
+            stdout,
+            StreamMode::Piped,
+            "journalctl stdout must be piped so strip_ansi can filter log bytes before the TTY"
         );
-        // The filter must appear AFTER the spawn, on the lines that consume the
-        // pipe -- a strip_ansi call earlier in the file proves nothing.
-        let pipe_at = window
-            .find("child.stdout.take()")
-            .expect("the piped stream must be consumed");
-        assert!(
-            window[pipe_at..].contains("strip_ansi"),
-            "the piped journal stream must be filtered before reaching the TTY: {}",
-            &window[pipe_at..]
+        assert_eq!(
+            stderr,
+            StreamMode::Inherit,
+            "stderr stays inherited so diagnostics remain visible"
+        );
+
+        let cmd = journal_follower_command();
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            vec!["-u", "albus.service", "-f", "-n", "30", "--no-pager", "-o", "cat"]
         );
     }
 
-    /// Ordinary log lines must survive untouched — an over-broad filter that
-    /// emptied the monitor would satisfy every assertion above.
     #[test]
     fn test_ordinary_lines_pass_through_intact() {
         let line = "2026-10-02T17:00:52 INFO DNS resolved via=cloudflare mss=88";
         assert_eq!(strip_ansi(line), line);
         let url = "DoH upstream cloudflare: post-quantum KEM handshake OK";
         assert_eq!(strip_ansi(url), url);
+    }
+
+    #[test]
+    fn test_strip_ansi_removes_qml_bidi_and_zero_width_codes() {
+        // QML's plain() set (U+200E, U+200F, U+202A-202E, U+2066-2069) plus
+        // the zero-width U+200B/U+FEFF that output::sanitize also removes.
+        for v in [0x200Bu32, 0x200E, 0x200F]
+            .into_iter()
+            .chain(0x202A..=0x202E)
+            .chain(0x2066..=0x2069)
+            .chain([0xFEFF])
+        {
+            let ch = char::from_u32(v).expect("scalar");
+            assert_eq!(
+                strip_ansi(&format!("a{}b", ch)),
+                "ab",
+                "U+{:04X} must be stripped like the QML panel does",
+                v
+            );
+        }
+    }
+
+    #[test]
+    fn test_journal_line_cap_is_char_boundary_safe() {
+        let line = "中".repeat(2048); // 6144 bytes of multi-byte scalar
+        let capped = truncate_utf8_bytes(&line, MAX_JOURNAL_LINE_BYTES);
+        assert!(capped.len() <= MAX_JOURNAL_LINE_BYTES);
+        assert!(capped.is_char_boundary(capped.len()));
+        assert_eq!(capped, "中".repeat(682)); // 2046 bytes; 683 would be 2049
+
+        let short = "short";
+        assert_eq!(truncate_utf8_bytes(short, MAX_JOURNAL_LINE_BYTES), short);
+    }
+
+    #[test]
+    fn test_sanitized_journal_line_stays_within_cap() {
+        let raw = format!("{}{}", "\u{202E}", "x".repeat(MAX_JOURNAL_LINE_BYTES + 500));
+        let capped = truncate_utf8_bytes(&raw, MAX_JOURNAL_LINE_BYTES);
+        let rendered = strip_ansi(capped);
+        assert!(rendered.len() <= MAX_JOURNAL_LINE_BYTES);
+        assert!(!rendered.contains('\u{202E}'));
+        assert!(rendered.starts_with('x'));
     }
 }

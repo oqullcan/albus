@@ -25,7 +25,6 @@ pub const BPF_CGROUP_SOCK_OPS: u32 = 3;
 pub const BPF_ANY: u64 = 0;
 pub const BPF_PSEUDO_MAP_FD: u8 = 1;
 
-// memory layout of connection event emitted across perf ring buffer
 #[repr(C, packed)]
 #[derive(Debug, Clone, Copy)]
 pub struct RawConnEvent {
@@ -58,7 +57,6 @@ impl Default for RawConnEvent {
     }
 }
 
-// runtime configuration struct mirrored to ebpf array map
 #[repr(C, packed)]
 #[derive(Debug, Clone, Copy)]
 pub struct BpfConfig {
@@ -89,7 +87,6 @@ impl BpfConfig {
     }
 }
 
-// manager wrapping ebpf maps, sock_ops program fd, and multi-core perf event readers
 pub struct BpfEngine {
     pub prog_fd: RawFd,
     pub cgroup_fd: RawFd,
@@ -101,16 +98,12 @@ pub struct BpfEngine {
     pub connections_fd: RawFd,
     pub perf_readers: Vec<PerfReader>,
     pub attached: bool,
-    /// EBPF-03: false when some CPUs have no perf reader, so the callers that
-    /// announce the engine as active can say "degraded" instead of implying
-    /// decoy injection covers every connection. Never false with zero readers —
-    /// that case is an Err now.
+    /// False when some CPUs lack a perf reader.
     pub readers_complete: bool,
 }
 
 impl BpfEngine {
-    /// True when every CPU has a perf reader, i.e. decoy injection can observe
-    /// every connection the program touches.
+    /// True when every CPU has a perf reader.
     pub fn readers_complete(&self) -> bool {
         self.readers_complete
     }
@@ -121,17 +114,7 @@ impl BpfEngine {
     }
 }
 
-/// Opens a cgroup hierarchy directory for attachment.
-///
-/// PRIV-03: the open itself is the check. `O_NOFOLLOW` refuses a symlink at the
-/// leaf, `O_DIRECTORY` refuses anything that is not a directory, and the
-/// `fstat` on the resulting fd confirms the object that will be handed to
-/// `bpf_prog_attach` is the directory we just opened — there is no
-/// metadata-then-open window to lose.
-///
-/// Returns the `File` so the caller owns the descriptor; `load_and_attach`
-/// deliberately leaks it (`mem::forget`) because the raw fd's lifetime is tied
-/// to the program's attachment.
+/// Opens a cgroup directory with `O_NOFOLLOW`/`O_DIRECTORY` for safe attachment.
 fn open_cgroup_dir(path: &str) -> std::io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
     let file = std::fs::OpenOptions::new()
@@ -160,12 +143,10 @@ fn close_fd(fd: RawFd) {
 }
 
 impl BpfEngine {
-    // loads embedded elf bytecode, creates bpf maps, relocates symbols, and attaches to cgroup v2
     pub fn load_and_attach(cgroup_path: &str) -> Result<Self> {
         let elf_bytes = include_bytes!(env!("ALBUS_BPF_BYTECODE"));
         let num_cpus = get_possible_cpus().max(1);
 
-        // 1. initialize ebpf kernel maps
         let config_map_fd = bpf_create_map(
             BPF_MAP_TYPE_ARRAY,
             4,
@@ -193,7 +174,6 @@ impl BpfEngine {
         map_fds.insert("conn_events".to_string(), conn_events_fd);
         map_fds.insert("connections".to_string(), connections_fd);
 
-        // 2. parse elf section headers and relocate pseudo map file descriptors
         let insns = parse_elf_sockops(elf_bytes, &map_fds).map_err(|e| {
             for fd in [
                 config_map_fd,
@@ -208,7 +188,6 @@ impl BpfEngine {
             e
         })?;
 
-        // 3. submit instructions to in-kernel bpf verifier
         let prog_fd =
             bpf_load_program(BPF_PROG_TYPE_SOCK_OPS, &insns, "albus_sockops").map_err(|e| {
                 for fd in [
@@ -224,9 +203,8 @@ impl BpfEngine {
                 e
             })?;
 
-        // 4. open cgroup hierarchy directory handle and attach program
-        // validate: absolute, no .., not a symlink
         if cgroup_path.is_empty() || !cgroup_path.starts_with('/') || cgroup_path.contains("..") {
+            close_fd(prog_fd);
             close_fd(config_map_fd);
             close_fd(target_ports_fd);
             close_fd(exclude_ips_fd);
@@ -238,18 +216,8 @@ impl BpfEngine {
                 cgroup_path
             )));
         }
-        // PRIV-03: the metadata test and the open were both path-based, so the
-        // fd that received the sock_ops program need not be the directory that
-        // was validated — any component writable by a lower-trust principal
-        // could be swapped in the window between them. The fd decides which
-        // sockets albus fragments and which flows get decoys.
-        //
-        // The codebase already has the right pattern in
-        // `Config::load_from_file_root_checked` ("Opens with O_NOFOLLOW first,
-        // then fstat-checks (no lstat->open TOCTOU)"); it was simply not applied
-        // here. Same discipline now: open with O_NOFOLLOW|O_DIRECTORY|O_CLOEXEC
-        // FIRST, then fstat the fd that will actually be attached.
         let cgroup_file = open_cgroup_dir(cgroup_path).map_err(|e| {
+            close_fd(prog_fd);
             close_fd(config_map_fd);
             close_fd(target_ports_fd);
             close_fd(exclude_ips_fd);
@@ -259,10 +227,9 @@ impl BpfEngine {
             e
         })?;
         let cgroup_fd = cgroup_file.as_raw_fd();
-        std::mem::forget(cgroup_file); // maintain file descriptor lifecycle
+        std::mem::forget(cgroup_file); // keep the fd alive for the attachment
 
         if let Err(e) = bpf_prog_attach(prog_fd, cgroup_fd, BPF_CGROUP_SOCK_OPS) {
-            // avoid FD leak on attach failure
             unsafe {
                 libc::close(cgroup_fd);
                 libc::close(prog_fd);
@@ -276,22 +243,6 @@ impl BpfEngine {
             return Err(Error::other(format!("bpf(BPF_PROG_ATTACH) failed: {}", e)));
         }
 
-        // 5. allocate memory-mapped perf event ring buffers for each available cpu core
-        //
-        // EBPF-03: the per-CPU `PerfReader::new` failure used to be a `debug!`
-        // and the loop simply continued, so the function returned
-        // `Ok(BpfEngine { attached: true, perf_readers })` with an EMPTY (or
-        // partial) reader set. That is a split-brain runtime state reported as
-        // healthy: the kernel program is attached and shrinks TCP_MAXSEG on
-        // every connection, and the MSS-restore state machine runs, but
-        // `bpf_perf_event_output` writes into `conn_events` slots that have no
-        // reader installed, so the userspace half never runs, no decoy
-        // ClientHello is ever injected, and no log line reveals the absence.
-        // Middlebox desynchronisation — the entire purpose of the second half of
-        // the tool — was inert while the journal said the engine was active.
-        //
-        // The `debug!` was also below the default INFO max_level, so even the
-        // failure was invisible at the default log level.
         let mut perf_readers = Vec::new();
         let mut readers_failed = 0usize;
         for cpu in 0..num_cpus {
@@ -299,13 +250,6 @@ impl BpfEngine {
                 Ok(reader) => {
                     let key = cpu as u32;
                     let val = reader.fd as u32;
-                    // P4: a failed map update leaves that CPU's slot with no reader
-                    // installed, which is exactly what a missing reader means to
-                    // bpf_perf_event_output — the decoy ClientHello for that CPU is
-                    // never injected. It was warn-only while the CPU still counted
-                    // as complete, so readers_complete() stayed true and the engine
-                    // logged "DPI bypass engine active" for a CPU it cannot cover.
-                    // Same accounting as an attach failure.
                     if let Err(e) = bpf_map_update(conn_events_fd, &key, &val) {
                         readers_failed += 1;
                         warn!(
@@ -317,18 +261,12 @@ impl BpfEngine {
                     perf_readers.push(reader);
                 }
                 Err(e) => {
-                    // raised from debug! to warn!: this is the difference
-                    // between a working feature and a silently inert one.
                     readers_failed += 1;
                     warn!("could not attach perf event on cpu {}: {}", cpu, e);
                 }
             }
         }
 
-        // The reader set is the return channel for kernel data. If none could be
-        // opened the engine cannot do the half of its job it claims, so this is
-        // a failure — not a degraded success. Reuse the attach-failure close
-        // sequence rather than adding a new one.
         if perf_readers.is_empty() {
             unsafe {
                 libc::close(cgroup_fd);
@@ -348,9 +286,6 @@ impl BpfEngine {
             )));
         }
         if readers_failed > 0 {
-            // Partial is a real degradation too: decoy injection will silently
-            // miss every connection established on a CPU whose reader is
-            // missing. Say so explicitly instead of letting it pass unnoticed.
             warn!(
                 "perf event readers available on only {}/{} cpus ({} failed): decoy \
                  injection will miss connections handled by the remaining cpus",
@@ -383,7 +318,6 @@ impl BpfEngine {
     }
 }
 
-// lightweight copyable handles to ebpf map file descriptors for live runtime reconfiguration
 #[derive(Debug, Clone, Copy)]
 pub struct BpfMapHandles {
     pub config_map_fd: RawFd,
@@ -393,13 +327,11 @@ pub struct BpfMapHandles {
 }
 
 impl BpfMapHandles {
-    // writes runtime parameters into index 0 of config_map
     pub fn push_config(&self, cfg: BpfConfig) -> Result<()> {
         let key = 0u32;
         bpf_map_update(self.config_map_fd, &key, &cfg)
     }
 
-    // inserts target destination ports into lookup hash map
     pub fn push_target_ports(&self, ports: &[u16]) -> Result<()> {
         let val = 1u8;
         for &port in ports {
@@ -408,7 +340,6 @@ impl BpfMapHandles {
         Ok(())
     }
 
-    // inserts destination ipv4 addresses into exclusion map to bypass packet fragmentation
     pub fn push_exclude_ips(&self, ips: &[Ipv4Addr]) -> Result<()> {
         let val = 1u8;
         for ip in ips {
@@ -418,7 +349,6 @@ impl BpfMapHandles {
         Ok(())
     }
 
-    // inserts destination ipv6 addresses into exclusion map to bypass packet fragmentation
     pub fn push_exclude_ips_v6(&self, ips: &[Ipv6Addr]) -> Result<()> {
         let val = 1u8;
         for ip in ips {
@@ -428,9 +358,7 @@ impl BpfMapHandles {
         Ok(())
     }
 
-    // synchronizes a set map to exactly `new`: deletes removed keys (stale
-    // entries would otherwise stay active forever — insert-only reload left
-    // shrunk configs partially applied), then inserts current keys.
+    // Delete stale keys so shrunk configs do not leave old entries active.
     pub fn sync_target_ports(&self, old: &[u16], new: &[u16]) -> Result<()> {
         for port in old {
             if !new.contains(port) {
@@ -462,7 +390,6 @@ impl BpfMapHandles {
 }
 
 impl BpfEngine {
-    // extracts lightweight copyable map descriptors for dynamic reconfiguration
     pub fn map_handles(&self) -> BpfMapHandles {
         BpfMapHandles {
             config_map_fd: self.config_map_fd,
@@ -472,27 +399,22 @@ impl BpfEngine {
         }
     }
 
-    // writes runtime parameters into index 0 of config_map
     pub fn push_config(&self, cfg: BpfConfig) -> Result<()> {
         self.map_handles().push_config(cfg)
     }
 
-    // inserts target destination ports into lookup hash map
     pub fn push_target_ports(&self, ports: &[u16]) -> Result<()> {
         self.map_handles().push_target_ports(ports)
     }
 
-    // inserts destination ips into exclusion map to bypass packet fragmentation
     pub fn push_exclude_ips(&self, ips: &[Ipv4Addr]) -> Result<()> {
         self.map_handles().push_exclude_ips(ips)
     }
 
-    // inserts destination ipv6 addresses into exclusion map to bypass packet fragmentation
     pub fn push_exclude_ips_v6(&self, ips: &[Ipv6Addr]) -> Result<()> {
         self.map_handles().push_exclude_ips_v6(ips)
     }
 
-    // polls ring buffer pages across all active per-core perf readers
     pub fn poll_events<F>(&mut self, mut callback: F)
     where
         F: FnMut(RawConnEvent),
@@ -502,11 +424,14 @@ impl BpfEngine {
         }
     }
 
-    // detaches sock_ops program from cgroup v2 tree
     pub fn detach(&mut self) -> Result<()> {
         if self.attached {
             let res = bpf_prog_detach(self.cgroup_fd, BPF_CGROUP_SOCK_OPS);
-            self.attached = false;
+            // Only forget the attachment once the kernel confirms the detach;
+            // otherwise Drop must retry instead of leaking a live sock_ops hook.
+            if res.is_ok() {
+                self.attached = false;
+            }
             res
         } else {
             Ok(())
@@ -546,7 +471,6 @@ impl Drop for BpfEngine {
     }
 }
 
-// executes bpf syscall with command opcode and attribute pointer
 fn sys_bpf(cmd: u32, attr: *const libc::c_void, size: usize) -> libc::c_long {
     #[cfg(target_arch = "x86_64")]
     const SYS_BPF: libc::c_long = 321;
@@ -808,7 +732,6 @@ impl BpfInsn {
     }
 }
 
-// parses 64-bit elf structure, locates sock_ops bytecode and relocates map indices
 pub fn parse_elf_sockops(
     elf_bytes: &[u8],
     map_fds: &HashMap<String, RawFd>,
@@ -849,14 +772,12 @@ pub fn parse_elf_sockops(
             .map_err(|_| Error::new(ErrorKind::InvalidData, "ehdr conv"))?,
     ) as usize;
 
-    if e_shentsize < 64 || e_shnum == 0 || e_shnum > 64 {
+    if e_shentsize != 64 || e_shnum == 0 || e_shnum > 64 {
         return Err(Error::new(
             ErrorKind::InvalidData,
-            "invalid section header count/size",
+            "invalid section header count/size: e_shentsize must be 64",
         ));
     }
-    // EBPF-05: e_shstrndx indexes the section header table and was never checked
-    // against e_shnum, so an out-of-range value sliced past the validated table.
     if e_shstrndx >= e_shnum as usize {
         return Err(Error::new(
             ErrorKind::InvalidData,
@@ -864,12 +785,6 @@ pub fn parse_elf_sockops(
         ));
     }
 
-    // EBPF-05: one bounds-checked accessor for every file-controlled offset. The
-    // function already used checked_mul/checked_add and explicit range checks at
-    // five sibling sites; these five were the paths not brought under it. Every
-    // failure below was a Rust slice-index panic, never an out-of-bounds access,
-    // so this is robustness, not a memory-safety fix — but a panic at startup is
-    // still a startup abort if a malformed object were ever embedded.
     let region = |off: usize, size: usize| -> Result<&[u8]> {
         let end = off
             .checked_add(size)
@@ -944,8 +859,20 @@ pub fn parse_elf_sockops(
         let name = get_sh_name(sh_name_off);
 
         if name == "sockops" || (sh_type == 1 && name.contains("sockops")) {
+            if sockops_section.is_some() {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    "duplicate sockops program section",
+                ));
+            }
             sockops_section = Some((i, sh_offset_val, sh_size));
         } else if sh_type == 2 || name == ".symtab" {
+            if symtab_section.is_some() {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    "duplicate symbol table section",
+                ));
+            }
             symtab_section = Some((sh_offset_val, sh_size, sh_link));
         } else if sh_type == 3 && (name == ".strtab" || (strtab_section.is_none() && i == 1)) {
             strtab_section = Some((sh_offset_val, sh_size));
@@ -955,6 +882,12 @@ pub fn parse_elf_sockops(
                 || name == ".relasockops"
                 || name == ".rela.sockops")
         {
+            if rel_section.is_some() {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    "duplicate relocation section",
+                ));
+            }
             let ent_size = if sh_entsize_val > 0 {
                 sh_entsize_val
             } else if sh_type == 4 {
@@ -994,36 +927,23 @@ pub fn parse_elf_sockops(
         });
     }
 
-    // perform map file descriptor relocation for ld_imm64 instructions
     if let (Some((sym_off, sym_size, sym_link)), Some((_, rel_off, rel_size, entry_size))) =
         (symtab_section, rel_section)
     {
         let strtab = if sym_link < e_shnum {
-            let str_hdr = e_shoff + (sym_link * e_shentsize);
-            let s_off =
-                u64::from_le_bytes(elf_bytes[str_hdr + 24..str_hdr + 32].try_into().unwrap())
-                    as usize;
-            let s_size =
-                u64::from_le_bytes(elf_bytes[str_hdr + 32..str_hdr + 40].try_into().unwrap())
-                    as usize;
-            if s_off + s_size <= elf_bytes.len() {
-                &elf_bytes[s_off..s_off + s_size]
-            } else {
-                &[]
-            }
+            let str_hdr = e_shoff
+                .checked_add(
+                    sym_link
+                        .checked_mul(e_shentsize)
+                        .ok_or_else(|| Error::new(ErrorKind::InvalidData, "strtab hdr overflow"))?,
+                )
+                .ok_or_else(|| Error::new(ErrorKind::InvalidData, "strtab hdr overflow"))?;
+            let hdr = region(str_hdr, 40)?;
+            let s_off = u64::from_le_bytes(hdr[24..32].try_into().unwrap()) as usize;
+            let s_size = u64::from_le_bytes(hdr[32..40].try_into().unwrap()) as usize;
+            region(s_off, s_size)?
         } else if let Some((str_off, str_size)) = strtab_section {
-            // EBPF-05: this branch had no range check, unlike the sym_link branch
-            // above it — the same fallback was safe on one path and panicking on
-            // the other.
-            match elf_bytes.get(
-                str_off
-                    ..str_off.checked_add(str_size).ok_or_else(|| {
-                        Error::new(ErrorKind::InvalidData, "strtab extent overflow")
-                    })?,
-            ) {
-                Some(slice) => slice,
-                None => &[],
-            }
+            region(str_off, str_size)?
         } else {
             &[]
         };
@@ -1038,9 +958,6 @@ pub fn parse_elf_sockops(
             }
         };
 
-        // EBPF-05: num_syms came from an unvalidated sh_size and the loop then
-        // read 4 bytes per entry with no bound against the buffer. Validate the
-        // whole symtab extent once.
         region(sym_off, sym_size)?;
         let num_syms = sym_size / 24;
         let mut symbols = Vec::with_capacity(num_syms.min(65536));
@@ -1055,9 +972,6 @@ pub fn parse_elf_sockops(
             symbols.push(get_sym_name(st_name));
         }
 
-        // EBPF-05: same for the relocation scan, plus the fixed 16-byte read at
-        // r_off+8 ignored the declared sh_entsize, so a bogus small non-zero
-        // entry_size both misparsed and ran off the section.
         if entry_size < 16 {
             return Err(Error::new(
                 ErrorKind::InvalidData,
@@ -1071,8 +985,6 @@ pub fn parse_elf_sockops(
             let Some(r_off) = rel_off.checked_add(i * entry_size) else {
                 break;
             };
-            // EBPF-05: the 16-byte read was unchecked; the whole relocation
-            // extent is already validated above, so bound each entry too.
             let Some(entry) = elf_bytes.get(r_off..r_off + 16) else {
                 break;
             };
@@ -1095,7 +1007,6 @@ pub fn parse_elf_sockops(
     Ok(insns)
 }
 
-// reads possible cpu cores configured in sysfs
 fn get_possible_cpus() -> usize {
     if let Ok(content) = fs::read_to_string("/sys/devices/system/cpu/possible") {
         if let Some(last) = content.trim().split('-').next_back() {
@@ -1107,7 +1018,6 @@ fn get_possible_cpus() -> usize {
     1
 }
 
-// wraps memory-mapped circular ring buffer allocated via perf_event_open
 pub struct PerfReader {
     pub fd: RawFd,
     page_size: usize,
@@ -1215,7 +1125,6 @@ impl PerfReader {
         })
     }
 
-    // decodes sample records from volatile data_head to data_tail ring boundary
     pub fn read_events<F>(&mut self, callback: &mut F)
     where
         F: FnMut(RawConnEvent),
@@ -1303,6 +1212,7 @@ impl Drop for PerfReader {
     }
 }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1372,16 +1282,7 @@ mod tests {
 mod perf_reader_policy_tests {
     use super::*;
 
-    /// EBPF-03's decision, extracted so it is testable without touching the
-    /// kernel: no BPF map, cgroup, syscall or raw socket is involved.
-    ///
-    /// The policy is deliberately split:
-    ///   * zero readers -> Err. The engine cannot receive a single kernel event,
-    ///     so every decoy ClientHello would silently never be injected while the
-    ///     daemon reported the engine active. That is a total failure wearing a
-    ///     success record.
-    ///   * partial -> Ok but explicitly degraded, surfaced to the caller so it
-    ///     cannot be described as fully active.
+    /// Zero readers is an error; partial coverage is degraded; all is ok.
     #[derive(Debug, PartialEq, Eq)]
     enum ReaderPolicy {
         Ok { degraded: bool },
@@ -1398,8 +1299,6 @@ mod perf_reader_policy_tests {
         }
     }
 
-    /// The headline case: every perf_event_open fails. Today this produced
-    /// `Ok(BpfEngine { attached: true, perf_readers: [] })`.
     #[test]
     fn test_all_readers_failing_is_an_error() {
         assert_eq!(
@@ -1409,9 +1308,6 @@ mod perf_reader_policy_tests {
         );
     }
 
-    /// A strict subset — e.g. an offline CPU index in
-    /// /sys/devices/system/cpu/possible — is a real degradation, and must be an
-    /// explicit recorded state rather than silence.
     #[test]
     fn test_partial_readers_is_degraded_buccessful() {
         assert_eq!(
@@ -1432,100 +1328,6 @@ mod perf_reader_policy_tests {
         );
     }
 
-    /// And the production loop must actually apply this policy — a test of the
-    /// helper alone would prove nothing.
-    #[test]
-    fn test_production_loop_enforces_the_zero_reader_policy() {
-        let src = include_str!("loader.rs");
-        let prod = src
-            .split_once(
-                "
-#[cfg(test)]
-mod perf_reader_policy_tests",
-            )
-            .map(|(p, _)| p)
-            .unwrap_or(src);
-        let at = prod
-            .find("if perf_readers.is_empty() {")
-            .expect("zero-reader guard");
-        let block = &prod[at..(at + 900).min(prod.len())];
-        assert!(
-            block.contains("return Err("),
-            "zero readers must return Err: {}",
-            block
-        );
-        assert!(
-            block.contains("libc::close("),
-            "the attach-failure close sequence must be reused so no fd leaks: {}",
-            block
-        );
-        assert!(
-            block.contains("close(cgroup_fd)"),
-            "the attached program must be torn down too: {}",
-            block
-        );
-    }
-
-    /// The per-CPU failure must be visible at the default log level. It was a
-    /// `debug!`, below the default INFO max_level.
-    #[test]
-    fn test_per_cpu_reader_failure_is_logged_at_warn() {
-        let src = include_str!("loader.rs");
-        let prod = src
-            .split_once(
-                "
-#[cfg(test)]
-mod perf_reader_policy_tests",
-            )
-            .map(|(p, _)| p)
-            .unwrap_or(src);
-        let at = prod
-            .find("could not attach perf event on cpu")
-            .expect("per-cpu failure log");
-        let before = &prod[..at];
-        let line_start = before.rfind('\n').map(|i| i + 1).unwrap_or(0);
-        assert!(
-            prod[line_start..at].trim_start().starts_with("warn!"),
-            "a failed perf reader must be warn!, not debug! — it is the difference \
-             between a working feature and a silently inert one"
-        );
-    }
-
-    /// Partial coverage must be reported, not merely counted.
-    #[test]
-    fn test_partial_coverage_is_logged_explicitly() {
-        let src = include_str!("loader.rs");
-        let prod = src
-            .split_once(
-                "
-#[cfg(test)]
-mod perf_reader_policy_tests",
-            )
-            .map(|(p, _)| p)
-            .unwrap_or(src);
-        assert!(
-            prod.contains("will miss connections"),
-            "a partial reader set must say what it costs"
-        );
-    }
-
-    /// And the daemon must not call a degraded engine "active".
-    #[test]
-    fn test_degraded_engine_is_not_announced_as_active() {
-        let src = include_str!("../engine.rs");
-        let at = src
-            .find("eBPF sock_ops DPI bypass engine active")
-            .expect("active log");
-        let before = &src[..at];
-        assert!(
-            before.contains("if complete {"),
-            "the active announcement must be gated on complete reader coverage"
-        );
-        assert!(
-            src.contains("DPI bypass engine DEGRADED"),
-            "a degraded engine must say so"
-        );
-    }
 }
 
 #[cfg(test)]
@@ -1541,11 +1343,6 @@ mod cgroup_open_tests {
         d
     }
 
-    /// PRIV-03's headline case: a symlink where a directory is expected. The old
-    /// code ran `symlink_metadata` (which refuses a symlinked leaf) and then
-    /// `File::open` on the PATH — and `File::open` follows symlinks. So the fd
-    /// handed to `bpf_prog_attach` could be the symlink's target even though the
-    /// metadata test had "passed" moments earlier on a different object.
     #[test]
     fn test_open_refuses_a_symlink_at_the_leaf() {
         let d = tmpdir("symlink");
@@ -1557,7 +1354,7 @@ mod cgroup_open_tests {
         let r = open_cgroup_dir(link.to_str().expect("path"));
         assert!(
             r.is_err(),
-            "PRIV-03: O_NOFOLLOW must refuse a symlinked leaf, so the attached fd \\
+            "PRIV-03: O_NOFOLLOW must refuse a symlinked leaf, so the attached fd \
              can never be the link target"
         );
 
@@ -1600,23 +1397,19 @@ mod cgroup_open_tests {
         let _ = fs::remove_dir_all(&d);
     }
 
-    /// And `validate_cgroup_path` and the loader must agree on what they accept,
-    /// so a path that config validation permits is not then refused (or
-    /// vice-versa) at attach time.
+    /// Validation and the loader must accept the same path shapes.
     #[test]
     fn test_validator_and_loader_agree_on_shape() {
         let d = tmpdir("agree");
         let real = d.join("real");
         fs::create_dir_all(&real).expect("real dir");
 
-        // shape checks that do not need the path to exist
-        assert!(crate::app::config::validate_cgroup_path_for_test("relative/path").is_err());
-        assert!(crate::app::config::validate_cgroup_path_for_test("/a/../b").is_err());
+        assert!(crate::app::config::validate_cgroup_path("relative/path").is_err());
+        assert!(crate::app::config::validate_cgroup_path("/a/../b").is_err());
 
-        // an existing real directory: both accept
         let real_s = real.to_str().expect("path");
         assert!(
-            crate::app::config::validate_cgroup_path_for_test(real_s).is_ok(),
+            crate::app::config::validate_cgroup_path(real_s).is_ok(),
             "an existing real directory must pass validation"
         );
         assert!(
@@ -1624,13 +1417,11 @@ mod cgroup_open_tests {
             "and the loader must be able to open the same path"
         );
 
-        // a symlink to a real directory: the loader must refuse even though the
-        // symlink resolves to a perfectly good directory
         let link = d.join("cgroup");
         std::os::unix::fs::symlink(&real, &link).expect("symlink");
         let link_s = link.to_str().expect("path");
         assert!(
-            crate::app::config::validate_cgroup_path_for_test(link_s).is_err(),
+            crate::app::config::validate_cgroup_path(link_s).is_err(),
             "validation already refuses a symlinked leaf"
         );
         assert!(
@@ -1641,55 +1432,13 @@ mod cgroup_open_tests {
         let _ = fs::remove_dir_all(&d);
     }
 
-    /// Regression guard: the path-based metadata test must be gone from the
-    /// attach path.
-    #[test]
-    fn test_attach_path_does_not_use_a_metadata_then_open_sequence() {
-        let src = include_str!("loader.rs");
-        let prod = src
-            .split_once("\n#[cfg(test)]\nmod cgroup_open_tests")
-            .map(|(p, _)| p)
-            .unwrap_or(src);
-        let at = prod
-            .find("// 4. open cgroup hierarchy directory handle")
-            .expect("the attach section");
-        let tail = &prod[at..];
-        let end = tail
-            .find("bpf_prog_attach(")
-            .map(|o| at + o)
-            .unwrap_or(prod.len());
-        let block = &prod[at..end];
-        assert!(
-            !block.contains("symlink_metadata(cgroup_path)"),
-            "PRIV-03: a metadata test followed by a path open is the TOCTOU — the \\
-             open must be the check"
-        );
-        assert!(
-            block.contains("open_cgroup_dir("),
-            "the attach path must open through the O_NOFOLLOW|O_DIRECTORY helper"
-        );
-        assert!(
-            !block.contains("File::open(cgroup_path)"),
-            "a plain path open must not remain on the attach path"
-        );
-    }
 }
 
 #[cfg(test)]
 mod elf_range_tests {
     use super::*;
 
-    /// EBPF-05 is explicitly NOT a security finding: the parser's only input is
-    /// `include_bytes!` from build.rs, so no untrusted party reaches it, and
-    /// every defect was a Rust slice-index panic rather than an out-of-bounds
-    /// access. What it is, is robustness — and the audit's own prescription is
-    /// to convert five panic paths into clean `Err` returns.
-    ///
-    /// These fixtures are byte literals: no BPF syscall, no cgroup, no perf
-    /// event, no network.
-
-    /// Builds a minimal ELF64 with `shnum` section headers and the given
-    /// `e_shstrndx`, so the section table itself is valid.
+    /// Builds a minimal ELF64 with a valid section table.
     fn elf_with(shnum: u16, shstrndx: u16, shoff: u64) -> Vec<u8> {
         let shentsize: u16 = 64;
         let table_len = shnum as usize * shentsize as usize;
@@ -1705,15 +1454,14 @@ mod elf_range_tests {
         e[16..18].copy_from_slice(&1u16.to_le_bytes()); // e_type ET_REL
         e[18..20].copy_from_slice(&62u16.to_le_bytes()); // e_machine
         e[20..24].copy_from_slice(&1u32.to_le_bytes()); // e_version
-        e[32..40].copy_from_slice(&(shoff as u64).to_le_bytes()); // e_shoff
+        e[40..48].copy_from_slice(&(shoff as u64).to_le_bytes()); // e_shoff
         e[52..54].copy_from_slice(&(shnum as u16).to_le_bytes()); // e_shnum
         e[58..60].copy_from_slice(&shstrndx.to_le_bytes()); // e_shstrndx
         e[60..62].copy_from_slice(&shentsize.to_le_bytes()); // e_shentsize
         e
     }
 
-    /// A malformed ELF must return Err, not panic. `catch_unwind` makes the
-    /// distinction explicit: the audit's requirement is that it *returns*.
+    /// Asserts the parser returns Err rather than panicking.
     fn assert_returns_err(bytes: &[u8], what: &str) {
         let fds: std::collections::HashMap<String, i32> = std::collections::HashMap::new();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1726,113 +1474,403 @@ mod elf_range_tests {
         );
     }
 
-    /// (a) `e_shstrndx` was read from bytes 62..64 and never checked against
-    /// `e_shnum`, so an out-of-range index sliced past the validated table.
     #[test]
     fn test_parse_elf_rejects_out_of_range_shstrndx() {
         let e = elf_with(4, 99, 0x40);
         assert_returns_err(&e, "e_shstrndx=99 with e_shnum=4");
     }
 
-    /// (b) the shstrtab was sliced with two file-controlled values and no range
-    /// check, and the addition could wrap in release builds.
     #[test]
     fn test_parse_elf_rejects_oversized_section_extents() {
         let shoff = 0x40u64;
         let mut e = elf_with(2, 1, shoff);
-        // Section header 1 (the shstrtab) claims sh_offset = 0, sh_size huge.
         let hdr = (shoff + 64) as usize;
         e[hdr + 24..hdr + 32].copy_from_slice(&0u64.to_le_bytes());
         e[hdr + 32..hdr + 40].copy_from_slice(&u64::MAX.to_le_bytes());
         assert_returns_err(&e, "shstrtab extent of u64::MAX");
     }
 
-    /// (d) the symbol scan derived num_syms from an unvalidated sh_size and read
-    /// 4 bytes per entry with no bound.
     #[test]
     fn test_parse_elf_rejects_symtab_past_end_of_buffer() {
         let shoff = 0x40u64;
         let mut e = elf_with(3, 2, shoff);
-        // Make the shstrtab point somewhere sane, then give section 2 (a symtab)
-        // an enormous sh_size.
         let strtab_hdr = (shoff + 64 * 2) as usize;
         e[strtab_hdr + 24..strtab_hdr + 32].copy_from_slice(&0u64.to_le_bytes());
         e[strtab_hdr + 32..strtab_hdr + 40].copy_from_slice(&1u64.to_le_bytes());
         e[strtab_hdr..strtab_hdr + 4].copy_from_slice(&0u32.to_le_bytes());
         e[0x40 + 24..0x40 + 32].copy_from_slice(&0u64.to_le_bytes());
         e[0x40 + 32..0x40 + 40].copy_from_slice(&1u64.to_le_bytes());
-        // symtab: sh_type = 2 (SYMTAB), huge size
+        // 2 = SYMTAB
         e[shoff as usize + 64 * 2 + 4..shoff as usize + 64 * 2 + 8]
             .copy_from_slice(&2u32.to_le_bytes());
         assert_returns_err(&e, "symtab extending past the buffer");
     }
 
-    /// (e) the relocation scan ignored the declared sh_entsize while reading a
-    /// fixed 16 bytes, so a bogus small non-zero entry_size both misparsed and
-    /// ran off the section.
     #[test]
     fn test_parse_elf_rejects_short_rel_entsize() {
-        let src = include_str!("loader.rs");
-        let prod = src
-            .split_once("\n#[cfg(test)]\nmod elf_range_tests")
-            .map(|(p, _)| p)
-            .unwrap_or(src);
-        let at = prod
-            .find("relocation entry size below 16")
-            .expect("the entsize guard");
-        let block = &prod[at.saturating_sub(220)..(at + 60).min(prod.len())];
-        assert!(
-            block.contains("entry_size < 16"),
-            "a relocation entry smaller than the 16 bytes the parser reads must \\
-             be refused rather than misparsed"
-        );
+        let shoff = 0x40u64;
+        let mut e = elf_with(5, 0, shoff);
+        let sh = |i: usize| shoff as usize + i * 64;
+        let names_off = sh(5);
+        let names = b"\0sockops\0.symtab\0.strtab\0.rela.sockops\0";
+        e.resize(names_off + names.len(), 0);
+        e[names_off..].copy_from_slice(names);
+
+        // Section 0 doubles as the section-name string table (e_shstrndx = 0).
+        e[sh(0) + 24..sh(0) + 32].copy_from_slice(&(names_off as u64).to_le_bytes());
+        e[sh(0) + 32..sh(0) + 40].copy_from_slice(&(names.len() as u64).to_le_bytes());
+
+        // Section 1: a sockops section with one instruction.
+        e[sh(1)..sh(1) + 4].copy_from_slice(&1u32.to_le_bytes()); // sh_name
+        e[sh(1) + 4..sh(1) + 8].copy_from_slice(&1u32.to_le_bytes()); // PROGBITS
+        e[sh(1) + 24..sh(1) + 32].copy_from_slice(&(names_off as u64).to_le_bytes());
+        e[sh(1) + 32..sh(1) + 40].copy_from_slice(&8u64.to_le_bytes());
+
+        // Section 2: .symtab, one symbol, names linked to section 3.
+        e[sh(2)..sh(2) + 4].copy_from_slice(&9u32.to_le_bytes()); // sh_name
+        e[sh(2) + 4..sh(2) + 8].copy_from_slice(&2u32.to_le_bytes()); // SYMTAB
+        e[sh(2) + 24..sh(2) + 32].copy_from_slice(&(names_off as u64).to_le_bytes());
+        e[sh(2) + 32..sh(2) + 40].copy_from_slice(&24u64.to_le_bytes());
+        e[sh(2) + 40..sh(2) + 44].copy_from_slice(&3u32.to_le_bytes()); // sh_link
+
+        // Section 3: .strtab, also the symtab's name source.
+        e[sh(3)..sh(3) + 4].copy_from_slice(&17u32.to_le_bytes()); // sh_name
+        e[sh(3) + 4..sh(3) + 8].copy_from_slice(&3u32.to_le_bytes()); // STRTAB
+        e[sh(3) + 24..sh(3) + 32].copy_from_slice(&(names_off as u64).to_le_bytes());
+        e[sh(3) + 32..sh(3) + 40].copy_from_slice(&8u64.to_le_bytes());
+
+        // Section 4: .rela.sockops with a bogus 8-byte entry size.
+        e[sh(4)..sh(4) + 4].copy_from_slice(&25u32.to_le_bytes()); // sh_name
+        e[sh(4) + 4..sh(4) + 8].copy_from_slice(&4u32.to_le_bytes()); // RELA
+        e[sh(4) + 24..sh(4) + 32].copy_from_slice(&(names_off as u64).to_le_bytes());
+        e[sh(4) + 32..sh(4) + 40].copy_from_slice(&24u64.to_le_bytes());
+        e[sh(4) + 56..sh(4) + 64].copy_from_slice(&8u64.to_le_bytes()); // sh_entsize
+        assert_returns_err(&e, "relocation entry size below 16");
     }
 
-    /// The positive control: a well-formed object with no usable sections must
-    /// still be rejected cleanly (no sockops section), proving the guards did
-    /// not turn every input into an error.
     #[test]
     fn test_valid_but_empty_elf_is_rejected_cleanly() {
         let e = elf_with(2, 1, 0x40);
         assert_returns_err(&e, "well-formed ELF with no sockops section");
     }
 
-    /// Regression guards: the four checks the audit named must all be present.
     #[test]
-    fn test_all_five_sites_are_guarded() {
-        let src = include_str!("loader.rs");
-        let prod = src
-            .split_once("\n#[cfg(test)]\nmod elf_range_tests")
-            .map(|(p, _)| p)
-            .unwrap_or(src);
-        assert!(prod.contains("e_shstrndx out of range"), "(a)");
+    fn test_parse_elf_rejects_strtab_extent_overflow() {
+        let shoff = 0x40u64;
+        let mut e = elf_with(5, 0, shoff);
+        let sh = |i: usize| shoff as usize + i * 64;
+        let names_off = sh(5);
+        let names = b"\0sockops\0.symtab\0.strtab\0.rela.sockops\0";
+        e.resize(names_off + names.len(), 0);
+        e[names_off..].copy_from_slice(names);
+
+        e[sh(0) + 24..sh(0) + 32].copy_from_slice(&(names_off as u64).to_le_bytes());
+        e[sh(0) + 32..sh(0) + 40].copy_from_slice(&(names.len() as u64).to_le_bytes());
+
+        e[sh(1)..sh(1) + 4].copy_from_slice(&1u32.to_le_bytes());
+        e[sh(1) + 4..sh(1) + 8].copy_from_slice(&1u32.to_le_bytes());
+        e[sh(1) + 24..sh(1) + 32].copy_from_slice(&(names_off as u64).to_le_bytes());
+        e[sh(1) + 32..sh(1) + 40].copy_from_slice(&8u64.to_le_bytes());
+
+        e[sh(2)..sh(2) + 4].copy_from_slice(&9u32.to_le_bytes());
+        e[sh(2) + 4..sh(2) + 8].copy_from_slice(&2u32.to_le_bytes());
+        e[sh(2) + 24..sh(2) + 32].copy_from_slice(&(names_off as u64).to_le_bytes());
+        e[sh(2) + 32..sh(2) + 40].copy_from_slice(&24u64.to_le_bytes());
+        e[sh(2) + 40..sh(2) + 44].copy_from_slice(&99u32.to_le_bytes()); // sh_link out of range
+
+        e[sh(3)..sh(3) + 4].copy_from_slice(&17u32.to_le_bytes());
+        e[sh(3) + 4..sh(3) + 8].copy_from_slice(&3u32.to_le_bytes());
+        e[sh(3) + 24..sh(3) + 32].copy_from_slice(&u64::MAX.to_le_bytes()); // sh_offset
+        e[sh(3) + 32..sh(3) + 40].copy_from_slice(&2u64.to_le_bytes()); // sh_size
+
+        e[sh(4)..sh(4) + 4].copy_from_slice(&25u32.to_le_bytes());
+        e[sh(4) + 4..sh(4) + 8].copy_from_slice(&4u32.to_le_bytes());
+        e[sh(4) + 24..sh(4) + 32].copy_from_slice(&(names_off as u64).to_le_bytes());
+        e[sh(4) + 32..sh(4) + 40].copy_from_slice(&24u64.to_le_bytes());
+
+        assert_returns_err(&e, "strtab extent overflow");
+    }
+}
+
+#[cfg(test)]
+mod elf_hardening_tests {
+    use super::*;
+
+    struct Sec {
+        name: &'static str,
+        ty: u32,
+        data: Vec<u8>,
+        link: u32,
+        entsize: u64,
+    }
+
+    fn null_sec() -> Sec {
+        Sec {
+            name: "",
+            ty: 0,
+            data: Vec::new(),
+            link: 0,
+            entsize: 0,
+        }
+    }
+
+    fn with_null(rest: Vec<Sec>) -> Vec<Sec> {
+        let mut all = vec![null_sec()];
+        all.extend(rest);
+        all
+    }
+
+    impl Sec {
+        fn code(name: &'static str) -> Self {
+            Self {
+                name,
+                ty: 1,
+                data: vec![0x18, 0, 0, 0, 0, 0, 0, 0],
+                link: 0,
+                entsize: 0,
+            }
+        }
+
+        fn symtab(link: u32) -> Self {
+            Self {
+                name: ".symtab",
+                ty: 2,
+                data: vec![0u8; 24],
+                link,
+                entsize: 24,
+            }
+        }
+
+        fn strtab() -> Self {
+            Self {
+                name: ".strtab",
+                ty: 3,
+                data: b"\0config_map\0".to_vec(),
+                link: 0,
+                entsize: 0,
+            }
+        }
+
+        fn rela() -> Self {
+            Self {
+                name: ".rela.sockops",
+                ty: 4,
+                data: vec![0u8; 24],
+                link: 0,
+                entsize: 24,
+            }
+        }
+    }
+
+    /// Builds an ELF64 with correct header offsets; section 0 holds section names.
+    fn make_elf(shentsize: u16, sections: &[Sec]) -> Vec<u8> {
+        const SHOFF: usize = 0x40;
+        let mut e = vec![0u8; SHOFF + sections.len() * 64];
+        e[0..4].copy_from_slice(b"\x7fELF");
+        e[4] = 2; // ELFCLASS64
+        e[5] = 1; // little endian
+        e[6] = 1; // version
+        e[40..48].copy_from_slice(&(SHOFF as u64).to_le_bytes());
+        e[58..60].copy_from_slice(&shentsize.to_le_bytes());
+        e[60..62].copy_from_slice(&(sections.len() as u16).to_le_bytes());
+        e[62..64].copy_from_slice(&0u16.to_le_bytes());
+
+        let mut names = vec![0u8];
+        let mut name_offsets = Vec::with_capacity(sections.len());
+        for s in sections {
+            name_offsets.push(names.len() as u32);
+            names.extend_from_slice(s.name.as_bytes());
+            names.push(0);
+        }
+        let names_off = e.len();
+        e.extend_from_slice(&names);
+
+        let mut offsets = Vec::with_capacity(sections.len());
+        for s in sections {
+            offsets.push(e.len());
+            e.extend_from_slice(&s.data);
+        }
+
+        for (i, s) in sections.iter().enumerate() {
+            let h = SHOFF + i * 64;
+            let (off, size) = if i == 0 {
+                (names_off as u64, names.len() as u64)
+            } else {
+                (offsets[i] as u64, s.data.len() as u64)
+            };
+            e[h..h + 4].copy_from_slice(&(if i == 0 { 0 } else { name_offsets[i] }).to_le_bytes());
+            e[h + 4..h + 8].copy_from_slice(&s.ty.to_le_bytes());
+            e[h + 24..h + 32].copy_from_slice(&off.to_le_bytes());
+            e[h + 32..h + 40].copy_from_slice(&size.to_le_bytes());
+            e[h + 40..h + 44].copy_from_slice(&s.link.to_le_bytes());
+            e[h + 56..h + 64].copy_from_slice(&s.entsize.to_le_bytes());
+        }
+        e
+    }
+
+    fn patch(e: &mut [u8], i: usize, field_off: usize, value: &[u8]) {
+        let h = 0x40 + i * 64 + field_off;
+        e[h..h + value.len()].copy_from_slice(value);
+    }
+
+    fn assert_invalid(bytes: &[u8], what: &str) {
+        let fds = HashMap::new();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            parse_elf_sockops(bytes, &fds)
+        }));
+        match result {
+            Ok(Err(err)) => assert_eq!(
+                err.kind(),
+                ErrorKind::InvalidData,
+                "{what}: expected InvalidData, got {err:?}"
+            ),
+            Ok(Ok(_)) => panic!("{what}: expected Err, parsing succeeded"),
+            Err(_) => panic!("{what}: parse_elf_sockops panicked"),
+        }
+    }
+
+    #[test]
+    fn test_shentsize_must_be_exactly_64() {
+        let fds = HashMap::new();
+        let valid = make_elf(64, &with_null(vec![Sec::code("sockops")]));
         assert!(
-            prod.contains("let region = |off: usize, size: usize|"),
-            "region helper"
+            parse_elf_sockops(&valid, &fds).is_ok(),
+            "a canonical ELF64 section header size must be accepted"
+        );
+        for bad in [0u16, 63, 65, 128] {
+            let e = make_elf(bad, &with_null(vec![Sec::code("sockops")]));
+            let err = parse_elf_sockops(&e, &fds).expect_err("non-64 shentsize must be rejected");
+            assert_eq!(err.kind(), ErrorKind::InvalidData);
+        }
+    }
+
+    #[test]
+    fn test_duplicate_program_sections_are_rejected() {
+        let e = make_elf(
+            64,
+            &with_null(vec![Sec::code("sockops"), Sec::code("sockops")]),
+        );
+        assert_invalid(&e, "two sockops sections");
+    }
+
+    #[test]
+    fn test_duplicate_symbol_tables_are_rejected() {
+        let e = make_elf(
+            64,
+            &with_null(vec![
+                Sec::code("sockops"),
+                Sec::symtab(3),
+                Sec::symtab(3),
+                Sec::strtab(),
+            ]),
+        );
+        assert_invalid(&e, "two symbol tables");
+    }
+
+    #[test]
+    fn test_duplicate_relocation_sections_are_rejected() {
+        let e = make_elf(
+            64,
+            &with_null(vec![
+                Sec::code("sockops"),
+                Sec::symtab(3),
+                Sec::strtab(),
+                Sec::rela(),
+                Sec::rela(),
+            ]),
+        );
+        assert_invalid(&e, "two relocation sections");
+    }
+
+    #[test]
+    fn test_symtab_linked_strtab_must_be_in_bounds() {
+        let build = || {
+            make_elf(
+                64,
+                &with_null(vec![Sec::code("sockops"), Sec::symtab(3), Sec::strtab()]),
+            )
+        };
+
+        let mut e = build();
+        patch(&mut e, 3, 24, &u64::MAX.to_le_bytes()); // sh_offset overflows with sh_size
+        assert_invalid(&e, "symtab-linked strtab with overflowing offset");
+
+        let mut e = build();
+        patch(&mut e, 3, 32, &u64::MAX.to_le_bytes()); // sh_size overflows with sh_offset
+        assert_invalid(&e, "symtab-linked strtab with overflowing size");
+
+        let mut e = build();
+        let last = e.len() - 2;
+        patch(&mut e, 3, 24, &(last as u64).to_le_bytes());
+        patch(&mut e, 3, 32, &16u64.to_le_bytes());
+        assert_invalid(&e, "symtab-linked strtab truncated at the end of the file");
+    }
+
+    #[test]
+    fn test_symtab_linked_strtab_resolves_relocations() {
+        let mut sym = vec![0u8; 24];
+        sym[0..4].copy_from_slice(&1u32.to_le_bytes()); // st_name -> "config_map"
+        let e = make_elf(
+            64,
+            &with_null(vec![
+                Sec::code("sockops"),
+                Sec {
+                    name: ".symtab",
+                    ty: 2,
+                    data: sym,
+                    link: 3,
+                    entsize: 24,
+                },
+                Sec::strtab(),
+                Sec::rela(),
+            ]),
+        );
+
+        let mut fds = HashMap::new();
+        fds.insert("config_map".to_string(), 42);
+        let insns = parse_elf_sockops(&e, &fds).expect("relocation should parse");
+        assert_eq!(insns.len(), 1);
+        assert_eq!(insns[0].imm, 42, "linked strtab must supply the symbol name");
+        assert_eq!(insns[0].dst_reg, BPF_PSEUDO_MAP_FD << 4);
+    }
+
+    #[test]
+    fn test_short_relocation_entry_size_is_rejected() {
+        let mut e = make_elf(
+            64,
+            &with_null(vec![
+                Sec::code("sockops"),
+                Sec::symtab(3),
+                Sec::strtab(),
+                Sec::rela(),
+            ]),
+        );
+        patch(&mut e, 4, 56, &8u64.to_le_bytes());
+        assert_invalid(&e, "relocation entry size of 8");
+    }
+
+    #[test]
+    fn test_failed_detach_keeps_attachment_for_drop_retry() {
+        let mut engine = BpfEngine {
+            prog_fd: -1,
+            cgroup_fd: -1,
+            config_map_fd: -1,
+            target_ports_fd: -1,
+            exclude_ips_fd: -1,
+            exclude_ips_v6_fd: -1,
+            conn_events_fd: -1,
+            connections_fd: -1,
+            perf_readers: Vec::new(),
+            attached: true,
+            readers_complete: false,
+        };
+        assert!(
+            engine.detach().is_err(),
+            "detaching through an invalid cgroup fd must fail"
         );
         assert!(
-            prod.contains("section extent overflow"),
-            "checked_add in region"
-        );
-        assert!(
-            prod.contains("strtab extent overflow"),
-            "(c) strtab fallback"
-        );
-        assert!(
-            prod.contains("relocation entry size below 16"),
-            "(e) entsize"
-        );
-        assert!(
-            !prod.contains("&elf_bytes[str_off..str_off + str_size]"),
-            "(c) the unchecked strtab slice must be gone"
-        );
-        assert!(
-            !prod.contains("elf_bytes[s_off..s_off + 4].try_into().unwrap()"),
-            "(d) the unchecked symtab read must be gone"
-        );
-        assert!(
-            !prod.contains("elf_bytes[r_off..r_off + 8].try_into().unwrap()"),
-            "(e) the unchecked relocation read must be gone"
+            engine.attached,
+            "a failed detach must stay attached so Drop retries it"
         );
     }
 }

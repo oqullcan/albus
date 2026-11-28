@@ -1,6 +1,6 @@
-//! rfc 6066 server name indication (sni) extension parser for clienthello records.
+//! rfc 6066 sni extension parser for clienthello records.
 
-// default pool of legitimate high-reputation domain snis used for decoy rotation
+// high-reputation snis for decoy rotation
 pub const DEFAULT_DECOY_SNI_POOL: &[&str] = &[
     "www.google.com",
     "cloudflare.com",
@@ -9,9 +9,7 @@ pub const DEFAULT_DECOY_SNI_POOL: &[&str] = &[
     "apple.com",
 ];
 
-// parses the server name indication hostname string from an incoming tls clienthello record
 pub fn parse_sni(data: &[u8]) -> Option<String> {
-    // 1. verify tls record layer encapsulation (content_type 0x16)
     if data.len() < 5 || data[0] != 0x16 {
         return None;
     }
@@ -22,7 +20,6 @@ pub fn parse_sni(data: &[u8]) -> Option<String> {
     }
     let hs = &data[5..5 + record_len];
 
-    // 2. verify handshake message type (0x01 client_hello)
     if hs.len() < 4 || hs[0] != 0x01 {
         return None;
     }
@@ -33,34 +30,29 @@ pub fn parse_sni(data: &[u8]) -> Option<String> {
     }
     let body = &hs[4..4 + hs_len];
 
-    // 3. parse clienthello parameters
     if body.len() < 34 {
         return None;
     }
     let mut pos = 34; // skip client version (2) + random (32)
 
-    // skip legacy session id vector
     if pos >= body.len() {
         return None;
     }
     let session_id_len = body[pos] as usize;
     pos += 1 + session_id_len;
 
-    // skip cipher suites vector
     if pos + 2 > body.len() {
         return None;
     }
     let cipher_suites_len = ((body[pos] as usize) << 8) | (body[pos + 1] as usize);
     pos += 2 + cipher_suites_len;
 
-    // skip compression methods vector
     if pos >= body.len() {
         return None;
     }
     let compression_len = body[pos] as usize;
     pos += 1 + compression_len;
 
-    // 4. parse extensions block length
     if pos + 2 > body.len() {
         return None;
     }
@@ -72,7 +64,6 @@ pub fn parse_sni(data: &[u8]) -> Option<String> {
     }
     let mut exts = &body[pos..pos + extensions_len];
 
-    // 5. iterate through extension blocks to locate server name (0x0000)
     while exts.len() >= 4 {
         let ext_type = ((exts[0] as u16) << 8) | (exts[1] as u16);
         let ext_len = ((exts[2] as usize) << 8) | (exts[3] as usize);
@@ -90,7 +81,6 @@ pub fn parse_sni(data: &[u8]) -> Option<String> {
     None
 }
 
-// parses host_name entries within the server name list extension data
 fn parse_sni_extension(data: &[u8]) -> Option<String> {
     if data.len() < 2 {
         return None;

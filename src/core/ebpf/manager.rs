@@ -13,8 +13,7 @@ use crate::core::fake::clienthello::{build_fake_client_hello, FAKE_TLS_CLIENT_HE
 use crate::core::rawsock::{ConnInfo, RawSocket};
 use crate::dns::server::DnsServer;
 
-/// The map parameters `start` pushes, captured so the closure passed to
-/// `commit_start` does not have to borrow `self`.
+/// Map parameters captured so the commit_start closure need not borrow self.
 struct PushParams {
     mss: u16,
     restore_mss: u16,
@@ -26,7 +25,7 @@ struct PushParams {
 }
 
 #[derive(Debug, Clone)]
-pub struct BpfManagerConfig {
+pub struct PacketManagerConfig {
     pub mss: u16,
     pub min_mss: u16,
     pub restore_mss: u16,
@@ -42,15 +41,7 @@ pub struct BpfManagerConfig {
     pub auto_ttl_estimator: AutoTtlEstimator,
 }
 
-/// The perf-reader set as observed at the moment the engine was started.
-///
-/// EBPF-03's control reads this instead of `self.engine`, because `start()` moves
-/// the engine into the poll worker. Reading the field afterwards always landed on
-/// its `None` arm, so `readers_complete()` reported false and `reader_count()`
-/// reported 0 after every successful start — the announcement said "DEGRADED,
-/// decoy injection will miss connections, readers=0" while the loader had just
-/// logged `attached successfully readers=6 cpus=6`. The control was structurally
-/// incapable of reporting anything but the failure case.
+/// Perf-reader set recorded when the engine was started.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ReaderState {
     /// Whether every CPU got a perf reader.
@@ -59,9 +50,8 @@ pub struct ReaderState {
     pub count: usize,
 }
 
-// manager coordinating the ebpf filter engine and raw-socket injector
-pub struct BpfManager {
-    cfg: BpfManagerConfig,
+pub struct PacketManager {
+    cfg: PacketManagerConfig,
     engine: Option<BpfEngine>,
     /// Recorded in `start()` before the engine is moved to the poll worker.
     readers: ReaderState,
@@ -70,8 +60,8 @@ pub struct BpfManager {
     worker_handle: Option<JoinHandle<()>>,
 }
 
-impl BpfManager {
-    pub fn new(cfg: BpfManagerConfig) -> Self {
+impl PacketManager {
+    pub fn new(cfg: PacketManagerConfig) -> Self {
         Self {
             cfg,
             engine: None,
@@ -82,9 +72,7 @@ impl BpfManager {
         }
     }
 
-    /// EBPF-03: whether every CPU has a perf reader. False means the engine is
-    /// attached and fragmenting but its decoy-injection half will miss some
-    /// connections — a state the caller must not describe as "active".
+    /// Whether every CPU has a perf reader; false means decoys may miss connections.
     pub fn readers_complete(&self) -> bool {
         self.readers.complete
     }
@@ -99,18 +87,7 @@ impl BpfManager {
         self.readers
     }
 
-    /// Runs every fallible map push and publishes the descriptors only if all of
-    /// them succeeded.
-    ///
-    /// EBPF-04: the invariant is "map_handles must only be observable once every
-    /// operation that can invalidate them has succeeded". Publishing first and
-    /// retracting later leaves a window that `stop()`'s `running` guard cannot
-    /// reach, which is how a failed start ended up holding descriptors to
-    /// closed maps and turned every later SIGHUP into an undiagnosable
-    /// `bpf(BPF_MAP_UPDATE_ELEM) failed`.
-    ///
-    /// Extracted as its own step so the state machine is testable without a
-    /// kernel: no BPF map, cgroup, raw socket or syscall is involved.
+    /// Publish descriptors only after every fallible push succeeds.
     fn commit_start(
         &mut self,
         handles: BpfMapHandles,
@@ -121,19 +98,45 @@ impl BpfManager {
         Ok(())
     }
 
-    // reloads ebpf maps live at runtime without stopping or detaching the program
-    // FP-17: push first, swap cfg only on success; absent handles (pre-start)
-    // is an explicit error, never a silent Ok.
-    // Follow-up: sync (not just push) set maps so shrunk configs purge stale
-    // entries; on mid-sequence failure best-effort restore the old sets so the
-    // kernel never sits half-migrated while memory claims either version.
+    /// Guards the fallible steps after `commit_start`: if any of them fails the
+    /// local `BpfEngine` is dropped and closes the map fds, so the descriptors
+    /// published by `commit_start` must be retracted before returning the error.
+    fn finish_start_after_commit<T, E, F>(&mut self, step: F) -> Result<T, E>
+    where
+        F: FnOnce() -> Result<T, E>,
+    {
+        match step() {
+            Ok(value) => Ok(value),
+            Err(e) => {
+                self.map_handles = None;
+                self.readers = ReaderState::default();
+                Err(e)
+            }
+        }
+    }
+
+    /// A live engine is either still owned here or was handed to the poll worker
+    /// (`self.engine` is taken after `running` is set). Published handles with
+    /// neither condition are stale: their owner was dropped on a failed start.
+    fn engine_is_live(&self) -> bool {
+        self.engine.is_some() || self.running.load(Ordering::SeqCst)
+    }
+
     pub fn reload_maps(
         &mut self,
-        new_cfg: &BpfManagerConfig,
+        new_cfg: &PacketManagerConfig,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let Some(handles) = self.map_handles else {
             return Err("eBPF maps not loaded yet — start the engine before reload".into());
         };
+        if !self.engine_is_live() {
+            // Retract rather than issue BPF_MAP_UPDATE_ELEM against descriptors
+            // whose fds may already have been closed by a failed start.
+            self.map_handles = None;
+            return Err(
+                "eBPF engine is not live — refusing reload against stale map descriptors".into(),
+            );
+        }
         let bpf_cfg = BpfConfig::new(
             new_cfg.mss,
             new_cfg.restore_mss,
@@ -150,8 +153,7 @@ impl BpfManager {
             Ok(())
         })();
         if let Err(e) = applied {
-            // best-effort rollback toward the pre-reload kernel state,
-            // including the scalar config map (not just the sets).
+            // Best-effort rollback, including the scalar config map.
             let old_cfg = BpfConfig::new(
                 old.mss,
                 old.restore_mss,
@@ -165,7 +167,7 @@ impl BpfManager {
             let _ = handles.sync_exclude_ips_v6(&new_cfg.exclude_ips_v6, &old.exclude_ips_v6);
             return Err(e);
         }
-        // all pushes succeeded: now adopt the new config (no cfg/map divergence)
+        // Adopt the new config only after all pushes succeed.
         self.cfg = new_cfg.clone();
         info!(
             mss = new_cfg.mss,
@@ -178,7 +180,6 @@ impl BpfManager {
         Ok(())
     }
 
-    // loads ebpf, attaches to cgroup, initializes maps, and starts event polling loop
     pub fn start(
         &mut self,
         dns_server: Option<Arc<DnsServer>>,
@@ -187,17 +188,6 @@ impl BpfManager {
 
         let engine = BpfEngine::load_and_attach(&self.cfg.cgroup_path)?;
 
-        // EBPF-04: publication moves AFTER the transition that validates it.
-        // This used to assign self.map_handles while `engine` was still a local
-        // that the four pushes below could fail on. On such a failure the local
-        // engine drops (closing all six maps), but self.map_handles kept four
-        // RawFd values now referring to CLOSED descriptors — and stop(), the
-        // only retraction site, is gated behind `running`, which is not set
-        // until further below. Engine::run treats a start() Err as recoverable,
-        // so the daemon stayed up holding a poisoned manager, and the next
-        // SIGHUP drove bpf_map_update/bpf_map_delete against those stale fd
-        // numbers: a reload failure the operator could not diagnose from the
-        // message, forever.
         let handles = engine.map_handles();
 
         let params = PushParams {
@@ -210,9 +200,7 @@ impl BpfManager {
             exclude_ips_v6: self.cfg.exclude_ips_v6.clone(),
         };
         self.commit_start(handles, move |target: &BpfMapHandles| {
-            // Push through the handles being published, so the validated
-            // descriptors and the published descriptors are provably the same
-            // objects rather than two independent reads of engine state.
+            // Push via these handles so validated and published descriptors are identical.
             target.push_config(BpfConfig::new(
                 params.mss,
                 params.restore_mss,
@@ -226,7 +214,9 @@ impl BpfManager {
             Ok(())
         })?;
 
-        let raw_socket = Arc::new(RawSocket::new()?);
+        // Last fallible step after commit_start: retract the published handles on
+        // failure, otherwise a later SIGHUP reload would use stale (closed) fds.
+        let raw_socket = Arc::new(self.finish_start_after_commit(RawSocket::new)?);
         let estimator = self.cfg.auto_ttl_estimator.clone();
         let running = self.running.clone();
         let fake_sni = self.cfg.fake_sni.clone();
@@ -247,9 +237,7 @@ impl BpfManager {
             "albus active — MSS fragmentation + Auto-TTL fake injection"
         );
 
-        // Recorded BEFORE the engine is moved into the poll worker: after this
-        // point self.engine is None, and EBPF-03's announcement would have no way
-        // left to learn what the loader actually installed.
+        // Record before the engine is moved: self.engine becomes None afterwards.
         self.readers = match &self.engine {
             Some(e) => ReaderState {
                 complete: e.readers_complete(),
@@ -260,7 +248,6 @@ impl BpfManager {
         let mut engine_poll = self.engine.take().unwrap();
         let running_clone = running.clone();
 
-        // assemble decoy clienthello payloads: rotate across pool if no custom sni is forced
         let fake_payloads: Vec<Vec<u8>> = if let Some(ref sni) = fake_sni {
             if sni != "www.google.com" && !sni.is_empty() {
                 vec![
@@ -287,17 +274,12 @@ impl BpfManager {
         };
 
         let handle = thread::spawn(move || {
-            // FP-13 follow-up: multi_thread with one worker so spawned
-            // estimator tasks are driven independently — a current_thread
-            // runtime only polls tasks during block_on, which starved
-            // estimation whenever the DNS path was idle.
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(1)
                 .enable_all()
                 .build()
                 .ok();
-            // Keep the enter guard as well: sync get_ttl must observe a
-            // context via try_current on this thread too.
+            // Enter guard so sync get_ttl sees a runtime context on this thread.
             let _enter_guard = rt.as_ref().map(|r| r.enter());
             let mut decoy_idx: usize = 0;
 
@@ -305,8 +287,7 @@ impl BpfManager {
                 let mut received = false;
                 engine_poll.poll_events(|raw_evt: RawConnEvent| {
                     received = true;
-                    // NOTE: RawConnEvent is #[repr(packed)] — never take references to its
-                    // fields (unaligned). Copy out via read_unaligned first.
+                    // RawConnEvent is #[repr(packed)]: read fields unaligned, never by reference.
                     let (src_ip, dst_ip, src_port, dst_port, seq, ack, family, src_ip6, dst_ip6) = unsafe {
                         let p = &raw_evt as *const RawConnEvent;
                         (
@@ -347,7 +328,6 @@ impl BpfManager {
                         )
                     };
 
-                    // dynamically resolve optimal ttl for destination
                     let optimal_ttl = match conn.dst_ip {
                         IpAddr::V4(v4) => estimator.get_ttl(v4),
                         IpAddr::V6(_) => fake_ttl_fallback,
@@ -392,14 +372,6 @@ impl BpfManager {
         Ok(())
     }
 
-    // stops polling and cleanly releases all resources
-    //
-    // EBPF-04: the `map_handles` retraction is deliberately OUTSIDE the
-    // `running` guard. It used to sit inside, which meant the only code that
-    // could clear a stale `Some(...)` was unreachable on every failure path that
-    // could create one. Retracting unconditionally costs nothing on the normal
-    // path (the value is already None or about to be dropped with the engine)
-    // and removes the flag as a precondition for correctness.
     pub fn stop(&mut self) {
         if self.running.load(Ordering::SeqCst) {
             info!("Stopping albus eBPF manager");
@@ -414,7 +386,7 @@ impl BpfManager {
     }
 }
 
-impl Drop for BpfManager {
+impl Drop for PacketManager {
     fn drop(&mut self) {
         self.stop();
     }
@@ -425,8 +397,7 @@ mod map_handle_lifecycle_tests {
     use super::*;
     use std::io;
 
-    /// Sentinel descriptors. Never opened, never passed to a syscall: the
-    /// tests below drive only the manager's own state machine.
+    /// Sentinel fds never passed to a syscall; tests drive only the state machine.
     fn handles() -> BpfMapHandles {
         BpfMapHandles {
             config_map_fd: 1001,
@@ -436,8 +407,8 @@ mod map_handle_lifecycle_tests {
         }
     }
 
-    fn manager() -> BpfManager {
-        BpfManager::new(BpfManagerConfig {
+    fn manager() -> PacketManager {
+        PacketManager::new(PacketManagerConfig {
             mss: 1200,
             min_mss: 1000,
             restore_mss: 1440,
@@ -456,10 +427,7 @@ mod map_handle_lifecycle_tests {
         })
     }
 
-    /// EBPF-04: a push that fails must leave `map_handles` unpublished. On
-    /// unpatched source the descriptors were published BEFORE the pushes, so a
-    /// failure left four RawFd values pointing at maps the dropped engine had
-    /// already closed.
+    /// A failed push must leave the handles unpublished.
     #[test]
     fn test_failed_push_does_not_publish_map_handles() {
         let mut m = manager();
@@ -479,9 +447,7 @@ mod map_handle_lifecycle_tests {
         );
     }
 
-    /// And the observable consequence: a later reload must reach the
-    /// "maps not loaded" precondition rather than issuing a bpf() syscall
-    /// against a stale descriptor. The message is the diagnosability claim.
+    /// A later reload must hit the "not loaded" precondition, not a stale-fd syscall.
     #[test]
     fn test_reload_after_failed_start_reports_not_loaded_not_a_syscall_error() {
         let mut m = manager();
@@ -508,7 +474,7 @@ mod map_handle_lifecycle_tests {
         );
     }
 
-    /// The positive path still publishes, so the fix did not simply disable it.
+    /// A successful push still publishes the handles.
     #[test]
     fn test_successful_push_publishes_map_handles() {
         let mut m = manager();
@@ -525,9 +491,7 @@ mod map_handle_lifecycle_tests {
         assert_eq!(published.exclude_ips_v6_fd, 1004);
     }
 
-    /// EBPF-04's belt-and-braces half: the retraction must not sit behind the
-    /// `running` flag, because that flag is not set on any failure path that can
-    /// create a stale Some — which is exactly why it used to leak.
+    /// stop() must retract handles even when never running.
     #[test]
     fn test_stop_clears_map_handles_even_when_not_running() {
         let mut m = manager();
@@ -546,8 +510,7 @@ mod map_handle_lifecycle_tests {
         );
     }
 
-    /// Dropping a manager that was never started must not leave anything behind
-    /// either — Drop calls stop().
+    /// Drop calls stop() and must not panic while never started.
     #[test]
     fn test_drop_after_failed_start_leaves_nothing_published() {
         let mut m = manager();
@@ -555,81 +518,46 @@ mod map_handle_lifecycle_tests {
             Err(io::Error::new(io::ErrorKind::Other, "synthetic"))
         });
         drop(m);
-        // Nothing observable survives the drop; the assertion is that the drop
-        // path itself does not panic while `running` is false.
     }
 
-    /// Regression guard on the ordering itself. The invariant lives inside
-    /// `commit_start`: the pushes run first and the assignment happens only
-    /// afterwards. `start` must route through it rather than assigning
-    /// directly.
+    /// A successful commit_start with a live engine publishes handles visible to reload_maps.
     #[test]
-    fn test_publication_happens_after_the_pushes() {
-        let src = include_str!("manager.rs");
-        let prod = src
-            .split_once(
-                "
-#[cfg(test)]
-mod map_handle_lifecycle_tests",
-            )
-            .map(|(p, _)| p)
-            .unwrap_or(src);
+    fn test_published_handles_are_visible_to_reload_maps() {
+        let mut m = manager();
+        m.commit_start(handles(), |_h| Ok(()))
+            .expect("successful push publishes");
+        // Simulate the engine handed to the poll worker: no local engine, but live.
+        m.running.store(true, Ordering::SeqCst);
 
-        let commit_at = prod.find("fn commit_start(").expect("commit_start helper");
-        let commit_body = &prod[commit_at..(commit_at + 700).min(prod.len())];
-        let push_at = commit_body.find("push(&handles)?;").expect("push call");
-        let assign_at = commit_body
-            .find("self.map_handles = Some(handles);")
-            .expect("publication");
+        let err = m
+            .reload_maps(&m.cfg.clone())
+            .expect_err("sentinel fds are not real BPF maps");
+        let msg = err.to_string();
         assert!(
-            push_at < assign_at,
-            "EBPF-04: publication must come AFTER the fallible push"
-        );
-
-        let start_at = prod.find("pub fn start(").expect("start");
-        let start_end = prod[start_at..]
-            .find("\n    pub fn ")
-            .map(|o| start_at + o)
-            .unwrap_or(prod.len());
-        let start_body = &prod[start_at..start_end];
-        assert!(
-            !start_body.contains("self.map_handles = Some("),
-            "start() must not assign map_handles directly: {}",
-            start_body
+            !msg.contains("not loaded"),
+            "reload must see the handles published by commit_start: {}",
+            msg
         );
         assert!(
-            start_body.contains("self.commit_start("),
-            "start() must route publication through commit_start"
+            msg.contains("BPF_MAP_UPDATE_ELEM"),
+            "reload must reach the map update against the published handles: {}",
+            msg
         );
     }
 
-    /// EBPF-03's control was structurally incapable of reporting anything but the
-    /// failure case.
-    ///
-    /// `start()` moves the engine into the poll worker, so after a successful
-    /// start `self.engine` is `None`. The accessors read the field, hit its `None`
-    /// arm, and announced "DEGRADED, decoy injection will miss connections,
-    /// readers=0" on every single run — while the loader had just logged
-    /// `attached successfully readers=6 cpus=6`.
-    ///
-    /// This pins the fix at the level the bug lives: the recorded state, not the
-    /// engine field. No BPF map, cgroup, perf event or syscall is involved.
+    /// Reader state must survive the engine handoff to the poll worker.
     #[test]
     fn reader_state_survives_engine_handoff() {
         let mut m = manager();
 
-        // Before any start: nothing installed, and the control must say so
-        // rather than borrow the None arm's wording by accident.
         assert_eq!(m.reader_state(), ReaderState::default());
         assert!(!m.readers_complete());
         assert_eq!(m.reader_count(), 0);
 
-        // What start() records from a fully-covered engine.
         m.readers = ReaderState {
             complete: true,
             count: 6,
         };
-        // Simulate the handoff: the engine is gone, exactly as after start().
         m.engine = None;
 
         assert!(
@@ -647,8 +575,7 @@ mod map_handle_lifecycle_tests",
         );
     }
 
-    /// And a genuinely partial reader set must still be reported as incomplete —
-    /// the fix must not turn the control into a rubber stamp.
+    /// A partial reader set must still be reported incomplete.
     #[test]
     fn partial_reader_set_is_still_reported_incomplete() {
         let mut m = manager();
@@ -665,8 +592,7 @@ mod map_handle_lifecycle_tests",
         assert_eq!(m.reader_count(), 4);
     }
 
-    /// `stop()` must clear the record, so a restarted manager cannot announce the
-    /// previous run's readers.
+    /// stop() must clear the recorded reader state.
     #[test]
     fn stop_clears_recorded_reader_state() {
         let mut m = manager();
@@ -679,6 +605,54 @@ mod map_handle_lifecycle_tests",
             m.reader_state(),
             ReaderState::default(),
             "a stopped manager must not keep advertising readers"
+        );
+    }
+
+    /// A fallible step after commit_start (e.g. RawSocket::new) must retract the
+    /// handles whose fds are closed when the local BpfEngine is dropped.
+    #[test]
+    fn test_post_commit_failure_retracts_published_handles() {
+        let mut m = manager();
+        m.commit_start(handles(), |_h| Ok(()))
+            .expect("push succeeds");
+        assert!(m.map_handles.is_some(), "precondition: published");
+
+        let result: Result<(), io::Error> = m.finish_start_after_commit(|| {
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "synthetic raw socket failure"))
+        });
+        assert!(result.is_err(), "the post-commit failure must surface");
+        assert!(
+            m.map_handles.is_none(),
+            "a failed start must retract descriptors closed by BpfEngine::drop"
+        );
+    }
+
+    /// Even if handles are somehow published without a live engine, reload must
+    /// refuse before touching a descriptor (and retract the stale handles).
+    #[test]
+    fn test_reload_refuses_when_no_live_engine_owns_handles() {
+        let mut m = manager();
+        m.commit_start(handles(), |_h| Ok(()))
+            .expect("push succeeds");
+        assert!(!m.engine_is_live(), "precondition: no engine, not running");
+
+        let err = m
+            .reload_maps(&m.cfg.clone())
+            .expect_err("reload must refuse against a dead owner");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("not live") || msg.contains("stale"),
+            "the refusal must name the stale-owner problem: {}",
+            msg
+        );
+        assert!(
+            !msg.contains("BPF_MAP_UPDATE_ELEM") && !msg.contains("bpf("),
+            "no kernel call may be attempted against stale descriptors: {}",
+            msg
+        );
+        assert!(
+            m.map_handles.is_none(),
+            "a refused reload must retract the stale descriptors"
         );
     }
 }

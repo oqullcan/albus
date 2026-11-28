@@ -1,4 +1,4 @@
-//! thread-safe in-memory cache mapping destination ipv4 addresses to calculated optimal ttl values.
+//! Thread-safe cache mapping IPv4 destinations to optimal TTL values.
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
@@ -34,9 +34,7 @@ impl TtlCache {
         }
     }
 
-    // queries cached ttl value for a destination ipv4 endpoint.
-    // FP-13: enforce the same 3600s horizon the evictor uses — entries must
-    // expire on read, not linger for daemon lifetime once the table is full.
+    /// Cached TTL, expired on read at the 3600s horizon.
     pub fn get(&self, ip: &Ipv4Addr) -> Option<u8> {
         let guard = self.inner.read().ok()?;
         let entry = guard.get(ip)?;
@@ -47,11 +45,9 @@ impl TtlCache {
         }
     }
 
-    // stores calculated optimal ttl with timestamp-based capacity eviction
     pub fn insert(&self, ip: Ipv4Addr, ttl: u8) {
         if let Ok(mut guard) = self.inner.write() {
             if guard.len() >= MAX_CACHE_ENTRIES {
-                // evict entries older than 3600 seconds when table capacity is saturated
                 guard.retain(|_, entry| entry.inserted_at.elapsed().as_secs() < 3600);
                 if guard.len() >= MAX_CACHE_ENTRIES {
                     if let Some(oldest) = guard.keys().next().cloned() {

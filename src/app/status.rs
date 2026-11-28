@@ -6,7 +6,6 @@ use crate::core::ebpf::features::{
 use std::env;
 use std::process::Command;
 
-// dispatches status query to plaintext or json formatter
 pub fn handle_status_command(json: bool) {
     if json {
         show_status_json();
@@ -15,31 +14,25 @@ pub fn handle_status_command(json: bool) {
     }
 }
 
-// prints diagnostic summary of kernel ebpf sock_ops support and privilege level
 pub fn show_status() {
-    println!("albus status");
-    println!("  platform:   linux/{}", env::consts::ARCH);
-    println!("  engine:     ebpf-sockops");
+    use crate::output::{info, kv, kv_status, rule};
+    rule("albus status");
+    kv("platform", &format!("linux/{}", env::consts::ARCH));
+    kv("engine", "eBPF sock_ops");
 
     if !has_service_privileges() {
-        println!("  (run with sudo for accurate capability detection)");
+        info("run with sudo for accurate capability detection");
         return;
     }
 
-    println!("  root:       {}", format_bool(is_root()));
-    println!(
-        "  cgroup_v2:  {}",
-        format_bool(is_cgroup_v2("/sys/fs/cgroup"))
-    );
-    println!("  sock_ops:   {}", format_bool(have_sock_ops()));
-    println!("  setsockopt: {}", format_bool(have_sock_ops()));
+    kv_status("root", format_bool(is_root()), is_root());
+    let cgroup = is_cgroup_v2("/sys/fs/cgroup");
+    kv_status("cgroup_v2", format_bool(cgroup), cgroup);
+    let sockops = have_sock_ops();
+    kv_status("sock_ops", format_bool(sockops), sockops);
+    kv_status("setsockopt", format_bool(sockops), sockops);
 }
 
-// FP-11: name-only pgrep is spoofable (exec -a albus). A candidate PID counts
-// only when its /proc exe resolves to this binary (or the installed system
-// binary) AND it runs as root. Unreadable /proc entries (other users' view of
-// a manually-run daemon) fail closed to inactive for the process leg — the
-// systemctl leg still covers the managed service.
 fn verified_albus_process() -> bool {
     use std::os::unix::fs::MetadataExt;
 
@@ -68,9 +61,6 @@ fn verified_albus_process() -> bool {
     false
 }
 
-// FP-11: single-PID verification step (pure logic over live /proc reads,
-// split out for testing). Counts only non-self PIDs whose exe is this binary
-// (or the installed system binary) and whose uid is root or the L1 service user.
 fn pid_is_verified_albus(pid: u32, self_exe: &Option<std::path::PathBuf>, my_pid: u32) -> bool {
     use std::os::unix::fs::MetadataExt;
 
@@ -90,7 +80,6 @@ fn pid_is_verified_albus(pid: u32, self_exe: &Option<std::path::PathBuf>, my_pid
         .unwrap_or(false)
 }
 
-// generates structured json payload consumed by desktop panels and status bars
 pub fn show_status_json() {
     let is_service_active = crate::app::service::systemctl()
         .args(["is-active", "--quiet", "albus.service"])
@@ -98,8 +87,6 @@ pub fn show_status_json() {
         .map(|s| s.success())
         .unwrap_or(false);
 
-    // FP-11: OR-composition kept for manually-run daemons, but the process leg
-    // now requires exe+uid verification instead of a bare name match.
     let is_process_running = verified_albus_process();
 
     let is_active = is_service_active || is_process_running;
@@ -140,8 +127,6 @@ fn format_bool(ok: bool) -> &'static str {
 mod tests {
     use super::*;
 
-    // FP-11: a same-named foreign binary (exec -a spoof) must never verify,
-    // regardless of any real daemon that may or may not be running.
     #[test]
     fn test_pid_spoof_rejected() {
         let self_exe = std::env::current_exe().ok();

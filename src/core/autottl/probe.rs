@@ -1,4 +1,4 @@
-//! hop distance heuristic measurement and optimal time-to-live middlebox desynchronization calculation.
+//! Hop-distance heuristics and optimal TTL calculation for middlebox desync.
 
 use std::collections::HashSet;
 use std::net::Ipv4Addr;
@@ -30,7 +30,7 @@ impl Default for AutoTtlConfig {
 pub struct AutoTtlEstimator {
     config: AutoTtlConfig,
     cache: TtlCache,
-    // FP-13: in-flight destinations so one miss spawns exactly one task.
+    // Tracks in-flight destinations so one miss spawns one task.
     inflight: Arc<Mutex<HashSet<Ipv4Addr>>>,
 }
 
@@ -43,7 +43,6 @@ impl AutoTtlEstimator {
         }
     }
 
-    // calculates optimal ttl for destination endpoint or schedules asynchronous background estimation
     pub fn get_ttl(&self, dst_ip: Ipv4Addr) -> u8 {
         if !self.config.enabled {
             return self.config.default_ttl;
@@ -53,13 +52,8 @@ impl AutoTtlEstimator {
             return ttl;
         }
 
-        // spawn non-blocking hop measurement task within runtime context.
-        // FP-13 follow-ups: dedup via the in-flight set (capped — no task
-        // storms on fan-out), poison-tolerant locks (fail open to default,
-        // never silently stuck).
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            // cap the in-flight set: fan-out beyond this falls back to
-            // default instead of queueing unbounded tasks.
+            // Cap in-flight tasks to avoid unbounded fan-out.
             const MAX_INFLIGHT: usize = 512;
             let mut set = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
             let fresh = set.len() < MAX_INFLIGHT && set.insert(dst_ip);
@@ -67,9 +61,7 @@ impl AutoTtlEstimator {
             if fresh {
                 let this = self.clone();
                 handle.spawn(async move {
-                    // scope guard: the entry is always released, even on
-                    // panic/cancellation, so one bad task cannot suppress
-                    // an IP's estimation for daemon lifetime.
+                    // RAII release prevents one failed task blocking an IP forever.
                     struct Release {
                         owner: AutoTtlEstimator,
                         ip: Ipv4Addr,
@@ -95,7 +87,6 @@ impl AutoTtlEstimator {
         self.config.default_ttl
     }
 
-    // derives middlebox drop ttl based on estimated path length
     pub fn calculate_optimal_ttl(&self, total_hops: u8) -> u8 {
         if total_hops <= 3 {
             self.config.min_ttl
@@ -122,7 +113,6 @@ impl AutoTtlEstimator {
     }
 }
 
-// parses /proc/net/route to determine the primary outbound interface and gateway
 pub fn resolve_default_network_interface() -> Option<(String, Ipv4Addr)> {
     if let Ok(content) = std::fs::read_to_string("/proc/net/route") {
         for line in content.lines().skip(1) {
@@ -133,9 +123,6 @@ pub fn resolve_default_network_interface() -> Option<(String, Ipv4Addr)> {
                 let gw_hex = fields[2];
 
                 // destination 00000000 signifies default gateway route (0.0.0.0/0).
-                // /proc/net/route hex is little-endian: parse then to_be() so
-                // Ipv4Addr::from (network-order u32) yields the right octets
-                // on little-endian hosts (all supported targets).
                 if dest_hex == "00000000" {
                     if let Ok(gw_val) = u32::from_str_radix(gw_hex, 16) {
                         let gw_ip = Ipv4Addr::from(gw_val.to_be());
@@ -148,12 +135,39 @@ pub fn resolve_default_network_interface() -> Option<(String, Ipv4Addr)> {
     None
 }
 
-// sends synthetic traceroute probe to estimate network layer router hop count.
-// FP-13 honesty note: no ICMP listener exists, so the reply cannot be read and
-// this returns a conservative constant. The estimator pipeline (runtime spawn,
-// dedup, expiring cache) around it is real; a true TTL-sweep measurement would
-// need raw ICMP sockets and is explicitly out of scope here.
+/// Pure predicate: is `dst_ip` a globally routable public unicast address that
+/// is safe to use as a TTL-probe destination?
+///
+/// `measure_hop_distance` emits a UDP datagram from a privileged process, so
+/// the destination must be one a caller could legitimately reach with a public
+/// TLS connection. Every non-public range is refused: unspecified, loopback,
+/// RFC1918/private, link-local (including cloud metadata such as
+/// 169.254.169.254), multicast, broadcast, shared/CGNAT and other special-use
+/// ranges. IPv4-mapped / NAT64-translated forms arrive here already reduced to
+/// their embedded `Ipv4Addr`, so the same checks reject those equivalents.
+fn is_public_probe_destination(dst_ip: Ipv4Addr) -> bool {
+    let o = dst_ip.octets();
+    !dst_ip.is_unspecified()
+        && !dst_ip.is_loopback()
+        && !dst_ip.is_private()
+        && !dst_ip.is_link_local()
+        && !dst_ip.is_multicast()
+        && !dst_ip.is_documentation()
+        && !(o[0] == 198 && o[1] == 18 || o[0] == 198 && o[1] == 19) // benchmarking 198.18/15
+        && !(o[0] >= 240) // reserved 240/4
+        && !(o[0] == 100 && (o[1] & 0xc0) == 64) // shared 100.64/10
+        && !(o[0] == 192 && o[1] == 0 && o[2] == 0) // IETF protocol assignments 192.0.0/24
+}
+
 pub async fn measure_hop_distance(dst_ip: Ipv4Addr) -> u8 {
+    // Cheap, pure refusal before any privileged network action. A rejected
+    // destination simply yields the same "unknown hop count" fallback (12) as
+    // a failed probe, so normal public-destination operation is unaffected.
+    if !is_public_probe_destination(dst_ip) {
+        debug!(ip = %dst_ip, "refusing TTL probe to non-public destination");
+        return 12;
+    }
+
     let socket = match tokio::net::UdpSocket::bind("0.0.0.0:0").await {
         Ok(s) => s,
         Err(_) => return 12,
@@ -226,5 +240,103 @@ mod tests {
     fn test_resolve_default_network_interface_execution() {
         let route = resolve_default_network_interface();
         let _ = route;
+    }
+
+    // --- Destination validation regressions for the privileged UDP probe ---
+
+    #[test]
+    fn test_public_destinations_allowed() {
+        for ip in [
+            Ipv4Addr::new(1, 1, 1, 1),
+            Ipv4Addr::new(8, 8, 8, 8),
+            Ipv4Addr::new(9, 9, 9, 9),
+            Ipv4Addr::new(93, 184, 216, 34),
+        ] {
+            assert!(
+                is_public_probe_destination(ip),
+                "public unicast {ip} must be an allowed probe destination"
+            );
+        }
+    }
+
+    #[test]
+    fn test_loopback_and_unspecified_rejected() {
+        for ip in [
+            Ipv4Addr::UNSPECIFIED,
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::new(127, 1, 2, 3),
+            Ipv4Addr::new(127, 255, 255, 255),
+        ] {
+            assert!(
+                !is_public_probe_destination(ip),
+                "{ip} must be rejected (loopback/unspecified)"
+            );
+        }
+    }
+
+    #[test]
+    fn test_rfc1918_private_rejected() {
+        for ip in [
+            Ipv4Addr::new(10, 0, 0, 1),
+            Ipv4Addr::new(10, 255, 255, 255),
+            Ipv4Addr::new(172, 16, 0, 1),
+            Ipv4Addr::new(172, 31, 255, 255),
+            Ipv4Addr::new(192, 168, 1, 1),
+            Ipv4Addr::new(192, 168, 255, 255),
+        ] {
+            assert!(
+                !is_public_probe_destination(ip),
+                "RFC1918 address {ip} must be rejected"
+            );
+        }
+        // Addresses just outside the RFC1918 blocks stay allowed.
+        assert!(is_public_probe_destination(Ipv4Addr::new(172, 15, 0, 1)));
+        assert!(is_public_probe_destination(Ipv4Addr::new(172, 32, 0, 1)));
+    }
+
+    #[test]
+    fn test_link_local_and_metadata_rejected() {
+        for ip in [
+            Ipv4Addr::new(169, 254, 0, 1),
+            Ipv4Addr::new(169, 254, 169, 254), // cloud metadata
+            Ipv4Addr::new(169, 254, 255, 255),
+        ] {
+            assert!(
+                !is_public_probe_destination(ip),
+                "link-local/metadata address {ip} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_multicast_and_broadcast_rejected() {
+        for ip in [
+            Ipv4Addr::new(224, 0, 0, 1),
+            Ipv4Addr::new(239, 255, 255, 255),
+            Ipv4Addr::new(255, 255, 255, 255), // broadcast
+        ] {
+            assert!(
+                !is_public_probe_destination(ip),
+                "non-public address {ip} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_ipv4_mapped_and_translated_equivalents_rejected() {
+        // A mapped or NAT64-translated IPv6 address reduces to the embedded
+        // Ipv4Addr before it reaches the probe, so the equivalent range checks
+        // must still refuse it.
+        for mapped in ["::ffff:127.0.0.1", "::ffff:10.0.0.1", "::ffff:169.254.169.254"] {
+            let v6: std::net::Ipv6Addr = mapped.parse().unwrap();
+            let v4 = v6.to_ipv4().expect("mapped address must convert to Ipv4Addr");
+            assert!(
+                !is_public_probe_destination(v4),
+                "mapped equivalent {mapped} (-> {v4}) must be rejected"
+            );
+        }
+        // A public mapped address remains allowed.
+        let v6: std::net::Ipv6Addr = "::ffff:1.1.1.1".parse().unwrap();
+        assert!(is_public_probe_destination(v6.to_ipv4().unwrap()));
     }
 }

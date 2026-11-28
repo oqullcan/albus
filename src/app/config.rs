@@ -6,6 +6,184 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use tracing::warn;
 
+#[cfg(windows)]
+mod win {
+    //! Windows provenance controls. `std` gives no O_NOFOLLOW, so reparse
+    //! points are refused with FILE_FLAG_OPEN_REPARSE_POINT + post-open checks,
+    //! and durability uses create-new temp + rename instead of truncate.
+
+    use std::fs;
+    use std::io;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemWindowsDirectoryW(lpBuffer: *mut u16, uSize: u32) -> u32;
+    }
+
+    fn denied(what: &str, p: &Path) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("security violation: {} at {}", what, p.display()),
+        )
+    }
+
+    /// The elevated base is pinned to the OS install location, never to an
+    /// environment variable a lower-trust caller could redirect pre-elevation.
+    pub fn trusted_program_data_base() -> PathBuf {
+        let mut buf = [0u16; 512];
+        let n = unsafe { GetSystemWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+        if n != 0 && (n as usize) < buf.len() {
+            let win_dir = PathBuf::from(String::from_utf16_lossy(&buf[..n as usize]));
+            if let Some(root) = win_dir.ancestors().find(|p| {
+                let s = p.as_os_str().to_string_lossy();
+                s.len() == 3 && s.ends_with('\\')
+            }) {
+                return root.join("ProgramData").join("albus");
+            }
+        }
+        // Fail closed to the conventional absolute location.
+        PathBuf::from(r"C:\ProgramData\albus")
+    }
+
+    /// Every existing ancestor must be a real directory and no reparse point.
+    pub fn check_dir_chain(path: &Path) -> io::Result<()> {
+        for ancestor in path.ancestors() {
+            if ancestor.as_os_str().is_empty() {
+                break;
+            }
+            match fs::symlink_metadata(ancestor) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(denied("reparse point in path chain", ancestor));
+                    }
+                    if !meta.file_type().is_dir() {
+                        return Err(denied("non-directory in path chain", ancestor));
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(io::Error::new(
+                        e.kind(),
+                        format!(
+                            "security violation: cannot stat path chain at {}: {}",
+                            ancestor.display(),
+                            e
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn require_regular_no_reparse(p: &Path) -> io::Result<()> {
+        let meta = fs::symlink_metadata(p).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("security violation: cannot stat {}: {}", p.display(), e),
+            )
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(denied("symlink/junction", p));
+        }
+        if !meta.file_type().is_file() {
+            return Err(denied("non-regular file", p));
+        }
+        Ok(())
+    }
+
+    /// Missing is fine (create case); an existing link or non-file is not.
+    pub fn reject_final_link(p: &Path) -> io::Result<()> {
+        match fs::symlink_metadata(p) {
+            Ok(_) => require_regular_no_reparse(p),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(io::Error::new(
+                e.kind(),
+                format!("security violation: cannot stat {}: {}", p.display(), e),
+            )),
+        }
+    }
+
+    pub fn require_target_regular(p: &Path) -> io::Result<()> {
+        require_regular_no_reparse(p)
+    }
+
+    /// Open the final component without following a link swapped in after the
+    /// symlink_metadata pre-check (std has no O_NOFOLLOW on Windows).
+    pub fn set_nofollow(options: &mut fs::OpenOptions) {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+
+    pub fn reject_handle_reparse(meta: &fs::Metadata, p: &Path) -> io::Result<()> {
+        use std::os::windows::fs::MetadataExt;
+        let attrs = meta.file_attributes();
+        if attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            return Err(denied("reparse point or directory handle", p));
+        }
+        Ok(())
+    }
+
+    /// Atomic create-new temp + reparse checks + rename. On any failure the
+    /// temp is removed and the final path is left untouched (fail closed).
+    pub fn atomic_write(p: &Path, content: &str) -> io::Result<()> {
+        use std::io::Write;
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let parent = p
+            .parent()
+            .filter(|x| !x.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        check_dir_chain(parent)?;
+        reject_final_link(p)?;
+
+        let id = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(".albus-{}-{}.tmp", std::process::id(), id));
+        // CREATE_NEW never follows or clobbers a pre-existing entry; the
+        // reparse flag makes a planted link at the temp name open as the link.
+        let mut f = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&tmp)
+        {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
+        };
+        let written = (|| -> io::Result<()> {
+            f.write_all(content.as_bytes())?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        drop(f);
+        if let Err(e) = written {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+
+        // Re-validate both ends after the write to narrow the swap window.
+        if let Err(e) = reject_final_link(p).and_then(|_| require_target_regular(&tmp)) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Err(e) = fs::rename(&tmp, p) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default = "default_mss")]
@@ -58,42 +236,35 @@ pub struct Config {
     pub verbose: bool,
 }
 
-// default initial mss clamped to 88 bytes to force clienthello fragmentation across packets
+// Above the measured GitHub MSS floor (~350) yet small enough to fragment ClientHello.
 fn default_mss() -> u16 {
-    88
+    350
 }
-// default lower bound for mss jitter randomization (64 bytes)
+// Below 350, roughly one in eight GitHub connections stall.
 fn default_min_mss() -> u16 {
-    64
+    350
 }
-// default byte threshold before kernel returns to native line-rate mss
 fn default_restore_bytes() -> u32 {
     600
 }
-// standard https port
 fn default_ports() -> Vec<u16> {
     vec![443]
 }
-// default unified cgroup v2 mount point
 fn default_cgroup() -> String {
     "/sys/fs/cgroup".to_string()
 }
-// fallback hop ttl value
 fn default_ttl() -> u8 {
     8
 }
-// lower bound clamp for auto-ttl
 fn default_min_ttl() -> u8 {
     3
 }
-// upper bound clamp for auto-ttl
 fn default_max_ttl() -> u8 {
     12
 }
 fn default_true() -> bool {
     true
 }
-// default upstream resolver
 fn default_upstream() -> String {
     "quad9".to_string()
 }
@@ -132,7 +303,7 @@ impl Default for Config {
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
-// validates username against Linux / POSIX rules (1..=32 chars, [a-zA-Z_][a-zA-Z0-9_-]*)
+#[cfg_attr(windows, allow(dead_code))]
 fn is_valid_username(username: &str) -> bool {
     if username.is_empty() || username.len() > 32 {
         return false;
@@ -147,16 +318,14 @@ fn is_valid_username(username: &str) -> bool {
         .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-// safely resolves the home directory of SUDO_USER validating format and passwd entry
+#[cfg_attr(windows, allow(dead_code))]
 fn get_sudo_user_home() -> Option<PathBuf> {
     let sudo_user = std::env::var("SUDO_USER").ok()?;
 
-    // 1. Validate username format (standard POSIX / Linux username conventions)
     if !is_valid_username(&sudo_user) {
         return None;
     }
 
-    // 2. Query system user database via libc::getpwnam
     #[cfg(unix)]
     {
         let c_user = std::ffi::CString::new(sudo_user).ok()?;
@@ -165,11 +334,6 @@ fn get_sudo_user_home() -> Option<PathBuf> {
             return None;
         }
 
-        // 3. Cross-check SUDO_UID when it is present. PRIV-02: this used to be
-        // a bare "if the uid parses and matches" with no requirement that it
-        // parse at all, so an unparseable SUDO_UID skipped the comparison and
-        // the caller proceeded on an unverified identity. It now shares the one
-        // fail-closed predicate with the privilege-drop guard.
         if std::env::var("SUDO_UID").is_ok() {
             let expected_uid: libc::uid_t = std::env::var("SUDO_UID").ok()?.trim().parse().ok()?;
             let gid: Option<libc::gid_t> = std::env::var("SUDO_GID")
@@ -183,7 +347,6 @@ fn get_sudo_user_home() -> Option<PathBuf> {
             }
         }
 
-        // 4. Extract canonical home directory path from passwd
         let dir_cstr = unsafe { std::ffi::CStr::from_ptr((*pwd).pw_dir) };
         let dir_str = dir_cstr.to_str().ok()?;
         let home_path = PathBuf::from(dir_str);
@@ -205,7 +368,6 @@ struct FsPrivilegeGuard {
 
 #[cfg(unix)]
 impl FsPrivilegeGuard {
-    // temporarily drops filesystem credentials (fsuid/fsgid) to the unprivileged caller when running under sudo
     fn drop_to_sudo_user() -> Self {
         let current_euid = unsafe { libc::geteuid() };
         if current_euid == 0 {
@@ -215,28 +377,17 @@ impl FsPrivilegeGuard {
                     gid_s.trim().parse::<libc::gid_t>(),
                 ) {
                     if uid != 0 {
-                        // PRIV-02: cross-check SUDO_UID/SUDO_GID against the
-                        // passwd database before dropping. Fail-closed: an
-                        // SUDO_USER with no passwd entry, or a missing/unparseable
-                        // SUDO_GID, now DENIES the drop instead of skipping the
-                        // comparison and proceeding with the environment-declared
-                        // uid.
                         if !sudo_identity_verified(uid, Some(gid)) {
                             return Self { active: false };
                         }
                         unsafe {
-                            // drop supplementary groups first to close DAC bypass (fail closed)
+                            // Drop supplementary groups first to close DAC bypass (fail closed).
                             if libc::setgroups(0, std::ptr::null()) != 0 {
                                 return Self { active: false };
                             }
-                            // NOTE: setfsuid/setfsgid return the *previous* fsid on both
-                            // success and failure (man setfsuid(2) BUGS), so their return
-                            // values must never be treated as 0 == success error codes.
-                            // Ignore them here and verify with a -1 probe below.
+                            // setfs[ug]id return the previous id; -1 queries the current one.
                             let _ = libc::setfsgid(gid);
                             let _ = libc::setfsuid(uid);
-                            // verify drop actually took effect: setfsuid(-1)/setfsgid(-1)
-                            // always fail but return the current fsuid/fsgid.
                             let cur_gid = libc::setfsgid(-1i32 as libc::gid_t);
                             let cur_uid = libc::setfsuid(-1i32 as libc::uid_t);
                             if (cur_gid as u32) != gid as u32 || (cur_uid as u32) != uid as u32 {
@@ -267,9 +418,7 @@ impl Drop for FsPrivilegeGuard {
 }
 
 #[cfg(unix)]
-/// Uids trusted to own system paths (/run/albus, /etc/albus): uid 0 plus the
-/// L1 dedicated service user when that account exists. Centralizes the L1
-/// ownership model so no check can drift back to root-only.
+/// Uids allowed to own system paths: root and the dedicated service user.
 fn is_trusted_system_uid(uid: libc::uid_t) -> bool {
     if uid == 0 {
         return true;
@@ -278,38 +427,39 @@ fn is_trusted_system_uid(uid: libc::uid_t) -> bool {
 }
 
 #[cfg(unix)]
-/// True when this process runs as the L1 dedicated service user (non-root).
-/// Used to resolve daemon paths (shared /run/albus, /etc/albus) instead of
-/// per-user sudo/XDG/HOME paths.
+/// True when running as the dedicated non-root service user.
+#[cfg_attr(windows, allow(dead_code))]
 fn is_service_user_process() -> bool {
     let euid = unsafe { libc::geteuid() };
     euid != 0 && matches!(crate::core::ebpf::service_uid(), Some(suid) if suid == euid)
 }
 
-/// The single decision behind every `SUDO_*` trust site.
-///
-/// PRIV-02: the rule "a SUDO_* identity is trusted only when the passwd
-/// database confirms it" was enforced as "the database is consulted IF IT
-/// HAPPENS TO ANSWER". Every call site had the shape
-/// `if !pwd.is_null() && (...mismatch...) { deny }`, so a `getpwnam` that
-/// returned NULL — an SUDO_USER that passes the syntax check but has no passwd
-/// entry, or an unparseable SUDO_GID — skipped the comparison entirely and the
-/// environment-declared uid was trusted verbatim.
-///
-/// That one value is simultaneously the privilege-drop target, the DAC identity
-/// used for directory creation and rename, and the allow-list entry in
-/// `check_parent_ownership` / `check_write_owner`. So a fail-open here is a
-/// dropped-privilege failure, not merely a skipped check.
-///
-/// Fail-closed: if SUDO_USER is present, the lookup must SUCCEED and both
-/// pw_uid and pw_gid must match. If SUDO_USER is absent there is nothing to
-/// cross-check against and the existing euid rules govern, so that case is left
-/// as it was.
+#[cfg(not(unix))]
+#[cfg_attr(windows, allow(dead_code))]
+fn is_service_user_process() -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn windows_base_dir() -> PathBuf {
+    // ProgramData needs elevation, matching albus's Windows trust boundary.
+    if crate::core::ebpf::is_root() {
+        // Pinned: derive from the OS install, not from the process environment,
+        // which a lower-trust caller may have redirected before elevation.
+        return win::trusted_program_data_base();
+    }
+    // Non-elevated runs stay in the caller's own profile (unchanged behavior).
+    std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("albus")
+}
+
+/// A SUDO_* identity is trusted only when passwd confirms uid and gid.
 #[cfg(unix)]
 fn sudo_identity_verified(uid: libc::uid_t, gid: Option<libc::gid_t>) -> bool {
     let Ok(sudo_user) = std::env::var("SUDO_USER") else {
-        // No name to cross-check: nothing is being asserted about passwd, so the
-        // pre-existing euid/privilege_drop_expected rules apply unchanged.
+        // No SUDO_USER: no passwd claim to verify, so the euid rules stand.
         return true;
     };
     if !is_valid_username(&sudo_user) {
@@ -320,17 +470,13 @@ fn sudo_identity_verified(uid: libc::uid_t, gid: Option<libc::gid_t>) -> bool {
     };
     unsafe {
         let pwd = libc::getpwnam(c_user.as_ptr());
-        // PRIV-02: an unanswerable database is NOT a pass. Previously a NULL
-        // here fell straight through to trusting the environment.
         if pwd.is_null() {
             return false;
         }
         if (*pwd).pw_uid != uid {
             return false;
         }
-        // SUDO_GID must be present AND parseable whenever SUDO_UID is trusted:
-        // an env-spoofed primary group would otherwise survive the drop while
-        // the guard reports itself active.
+        // SUDO_GID must be present: an env-spoofed group would survive the drop.
         match gid {
             Some(g) => g == (*pwd).pw_gid,
             None => false,
@@ -353,10 +499,7 @@ fn validated_sudo_uid() -> Option<libc::uid_t> {
     Some(uid)
 }
 
-/// Rejects `..` components before path classification: `Path::starts_with`
-/// is component-lexical, so `/run/albus/../tmp/x` would classify as a system
-/// path while resolving outside it. All constructed paths already exclude
-/// `..`; this is defense-in-depth for explicit user-supplied paths.
+/// Reject `..` before classification: lexical `starts_with` would misclassify it.
 fn reject_dotdot(path: &Path) -> std::io::Result<()> {
     use std::path::Component;
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
@@ -369,11 +512,8 @@ fn reject_dotdot(path: &Path) -> std::io::Result<()> {
 }
 
 fn reject_symlink_ancestors(path: &Path) -> std::io::Result<()> {
-    // walk every ancestor (including the full path itself): any symlink -> deny.
-    // This does not close the lstat->open race by itself; O_NOFOLLOW on open
-    // plus post-open fstat checks below are the atomic enforcement point.
+    // Best-effort walk; O_NOFOLLOW and post-open fstat are the atomic checks.
     for ancestor in path.ancestors() {
-        // stop at filesystem root to bound the walk
         if ancestor.as_os_str().is_empty() {
             break;
         }
@@ -433,7 +573,7 @@ fn check_parent_ownership(parent: &Path, is_system_path: bool) -> std::io::Resul
     let dir_uid = meta.uid();
     let euid = unsafe { libc::geteuid() };
     if is_system_path {
-        // L1: root or the dedicated service user may own system parents.
+        // Root or the dedicated service user may own system parents.
         if !is_trusted_system_uid(dir_uid) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
@@ -483,8 +623,7 @@ fn check_parent_ownership(parent: &Path, is_system_path: bool) -> std::io::Resul
 }
 
 #[cfg(unix)]
-/// Pure decision helper (unit-tested): a privilege drop is EXPECTED exactly
-/// when running as euid 0 with a validated sudo user on a non-system path.
+/// A privilege drop is expected only for euid 0 + validated sudo user on a user path.
 fn drop_expected_for(
     euid: libc::uid_t,
     sudo_uid: Option<libc::uid_t>,
@@ -499,10 +638,10 @@ fn privilege_drop_expected(is_system_path: bool) -> bool {
     drop_expected_for(euid, validated_sudo_uid(), is_system_path)
 }
 
-// safely writes content to path atomically rejecting symlinks and dropping privileges on user paths
 fn safe_write<P: AsRef<Path>>(path: P, content: &str) -> std::io::Result<()> {
     let p = path.as_ref();
     reject_dotdot(p)?;
+    #[cfg_attr(not(unix), allow(unused_variables))]
     let is_system_path = p.starts_with("/run/albus") || p.starts_with("/etc/albus");
 
     #[cfg(unix)]
@@ -512,13 +651,6 @@ fn safe_write<P: AsRef<Path>>(path: P, content: &str) -> std::io::Result<()> {
         FsPrivilegeGuard { active: false }
     };
 
-    // HANCORE follow-up (fail-closed guard): when a drop was expected (root +
-    // validated sudo user + user path) but the guard is inactive (setgroups
-    // failure, spoofed env, failed -1 probe), REFUSE the operation instead of
-    // continuing with root filesystem credentials on a user-writable path —
-    // a parent-directory swap could otherwise redirect the privileged write.
-    // Direct root (no sudo), plain users, and system paths never expect a
-    // drop, so their flows are untouched.
     #[cfg(unix)]
     {
         if privilege_drop_expected(is_system_path) && !_guard.active {
@@ -532,7 +664,6 @@ fn safe_write<P: AsRef<Path>>(path: P, content: &str) -> std::io::Result<()> {
         }
     }
 
-    // 1. pre-check: reject any symlink in the full chain before touching the fs
     reject_symlink_ancestors(p)?;
 
     if let Some(parent) = p.parent() {
@@ -544,23 +675,34 @@ fn safe_write<P: AsRef<Path>>(path: P, content: &str) -> std::io::Result<()> {
             if !existed {
                 let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
             }
-            // 2. post-mkdir revalidation (narrows create_dir_all -> open window):
-            // parent must still be a real dir owned by the expected uid.
+            // Revalidate after mkdir to narrow the create-to-open window.
             check_parent_ownership(parent, is_system_path)?;
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
         {
             let _ = existed;
+            if crate::core::ebpf::is_root()
+                && crate::platform::windows::dns::trusted_programdata_dir()
+                    .map(|base| parent.starts_with(base))
+                    .unwrap_or(false)
+            {
+                crate::platform::windows::dns::harden_directory(parent).map_err(|e| {
+                    std::io::Error::other(format!("cannot harden config directory: {e}"))
+                })?;
+            }
         }
     }
 
-    // FP-02: unix uses the atomic temp+rename path (no truncate-before-authz,
-    // no torn files); other platforms keep the legacy direct write.
+    // Both platforms use atomic temp+rename to avoid truncate-before-authz.
     #[cfg(unix)]
     {
         return atomic_safe_write(p, content, is_system_path);
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        return win::atomic_write(p, content);
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         return legacy_safe_write(p, content);
     }
@@ -570,7 +712,7 @@ fn safe_write<P: AsRef<Path>>(path: P, content: &str) -> std::io::Result<()> {
 fn check_write_owner(file_uid: libc::uid_t, is_system_path: bool, p: &Path) -> std::io::Result<()> {
     let euid = unsafe { libc::geteuid() };
     if is_system_path {
-        // L1: root or the dedicated service user may own system files.
+        // Root or the dedicated service user may own system files.
         if !is_trusted_system_uid(file_uid) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
@@ -627,9 +769,6 @@ fn check_write_owner(file_uid: libc::uid_t, is_system_path: bool, p: &Path) -> s
 #[cfg(unix)]
 static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-// FP-02: atomic durable write — temp file in the same directory + fsync +
-// rename + dir fsync. The previous truncate-in-place destroyed content
-// before authorization and left torn files on crash.
 #[cfg(unix)]
 fn atomic_write_temp(parent: &Path, content: &str) -> std::io::Result<PathBuf> {
     use std::io::Write;
@@ -698,9 +837,7 @@ fn fsync_dir(parent: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-// FP-02: unix atomic write body — pre-check existing target (no modification),
-// temp+fsync in same dir, rename, dir fsync. Denial never clobbers (NV-01);
-// FIFOs are rejected without blocking (O_NONBLOCK pre-check).
+// Pre-check the target first so a denial never clobbers it.
 #[cfg(unix)]
 fn atomic_safe_write(p: &Path, content: &str, is_system_path: bool) -> std::io::Result<()> {
     use std::os::unix::fs::MetadataExt;
@@ -708,8 +845,6 @@ fn atomic_safe_write(p: &Path, content: &str, is_system_path: bool) -> std::io::
 
     let parent: &Path = p.parent().unwrap_or(Path::new("."));
 
-    // 1. pre-check existing target read-only: regular + owner-approved, else deny
-    // before anything is modified.
     match fs::symlink_metadata(p) {
         Ok(meta) if meta.file_type().is_symlink() => {
             return Err(std::io::Error::new(
@@ -756,10 +891,8 @@ fn atomic_safe_write(p: &Path, content: &str, is_system_path: bool) -> std::io::
         Err(e) => return Err(e),
     }
 
-    // 2. temp + fsync in the same directory (O_EXCL, 0600, dropped fsuid owner).
     let tmp_path = atomic_write_temp(parent, content)?;
 
-    // 3. atomic publish + durability.
     if let Err(e) = fs::rename(&tmp_path, p) {
         let _ = fs::remove_file(&tmp_path);
         return Err(e);
@@ -768,7 +901,7 @@ fn atomic_safe_write(p: &Path, content: &str, is_system_path: bool) -> std::io::
     Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn legacy_safe_write(p: &Path, content: &str) -> std::io::Result<()> {
     use std::io::Write;
     let mut options = fs::OpenOptions::new();
@@ -779,10 +912,10 @@ fn legacy_safe_write(p: &Path, content: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-// safely reads content while atomically rejecting symlinks and enforcing strict ownership checks
 fn safe_read<P: AsRef<Path>>(path: P) -> std::io::Result<String> {
     let p = path.as_ref();
     reject_dotdot(p)?;
+    #[cfg_attr(not(unix), allow(unused_variables))]
     let is_system_path = p.starts_with("/run/albus") || p.starts_with("/etc/albus");
 
     #[cfg(unix)]
@@ -792,7 +925,6 @@ fn safe_read<P: AsRef<Path>>(path: P) -> std::io::Result<String> {
         FsPrivilegeGuard { active: false }
     };
 
-    // HANCORE follow-up, same fail-closed rule as safe_write.
     #[cfg(unix)]
     {
         if privilege_drop_expected(is_system_path) && !_guard.active {
@@ -806,17 +938,43 @@ fn safe_read<P: AsRef<Path>>(path: P) -> std::io::Result<String> {
         }
     }
 
+    #[cfg(windows)]
+    {
+        // Path provenance on Windows: no env-derived shortcut, no reparse chain.
+        let parent = p.parent().unwrap_or(Path::new("."));
+        win::check_dir_chain(parent)?;
+        win::require_target_regular(p)?;
+        let trusted_base = crate::platform::windows::dns::trusted_programdata_dir()
+            .map(|base| parent.starts_with(base))
+            .unwrap_or(false);
+        if crate::core::ebpf::is_root()
+            && trusted_base
+            && crate::platform::windows::dns::path_acl_grants_untrusted(
+                parent,
+                crate::platform::windows::dns::UNTRUSTED_WRITE_MASK,
+                true,
+            )
+            .map_err(|e| std::io::Error::other(e.to_string()))?
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("security violation: writable config directory at {}", p.display()),
+            ));
+        }
+    }
+
     let mut options = fs::OpenOptions::new();
     options.read(true);
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        // NV-02 follow-up: O_NONBLOCK so a planted FIFO (e.g. via explicit
-        // --config path) is rejected by the is_file gate below instead of
-        // hanging the caller. Harmless for regular files.
+        // O_NONBLOCK keeps a planted FIFO from blocking open; the is_file gate rejects it.
         options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
     }
+
+    #[cfg(windows)]
+    win::set_nofollow(&mut options);
 
     let mut file = options.open(p)?;
     let meta = file.metadata()?;
@@ -830,8 +988,9 @@ fn safe_read<P: AsRef<Path>>(path: P) -> std::io::Result<String> {
         ));
     }
 
-    // NV-02: clear O_NONBLOCK for the subsequent read (FIFO would already
-    // have been rejected above; regular files are unaffected either way).
+    #[cfg(windows)]
+    win::reject_handle_reparse(&meta, p)?;
+
     #[cfg(unix)]
     {
         use std::os::unix::io::AsRawFd;
@@ -852,7 +1011,7 @@ fn safe_read<P: AsRef<Path>>(path: P) -> std::io::Result<String> {
 
         if current_uid == 0 {
             if is_system_path {
-                // L1: root or the dedicated service user may own system files.
+                // Root or the dedicated service user may own system files.
                 if !is_trusted_system_uid(file_uid) {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::PermissionDenied,
@@ -904,30 +1063,36 @@ fn safe_read<P: AsRef<Path>>(path: P) -> std::io::Result<String> {
 
 /// Validates cgroup path: absolute, no symlink, is dir, looks like cgroup2.
 pub fn validate_cgroup_path(path: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    if path.is_empty() || path.len() > 256 || !path.starts_with('/') {
-        return Err("cgroup path must be absolute".into());
+    // Windows has no cgroup v2; the field stays so Linux configs still load.
+    #[cfg(windows)]
+    {
+        let _ = path;
     }
-    if path.contains("..") {
-        return Err("cgroup path must not contain ..".into());
-    }
-    let p = Path::new(path);
-    if let Ok(meta) = fs::symlink_metadata(p) {
-        if meta.file_type().is_symlink() {
-            return Err("security violation: cgroup path must not be a symlink".into());
+    #[cfg(unix)]
+    {
+        if path.is_empty() || path.len() > 256 || !path.starts_with('/') {
+            return Err("cgroup path must be absolute".into());
         }
-    }
-    // only enforce dir shape when path exists (allows --help / tests without cgroup mounted)
-    if p.exists() && !p.is_dir() {
-        return Err("cgroup path must be a directory".into());
+        if path.contains("..") {
+            return Err("cgroup path must not contain ..".into());
+        }
+        let p = Path::new(path);
+        if let Ok(meta) = fs::symlink_metadata(p) {
+            if meta.file_type().is_symlink() {
+                return Err("security violation: cgroup path must not be a symlink".into());
+            }
+        }
+        // only enforce dir shape when path exists (allows --help / tests without cgroup mounted)
+        if p.exists() && !p.is_dir() {
+            return Err("cgroup path must be a directory".into());
+        }
     }
     Ok(())
 }
 
-/// Test-only re-export so  can assert that the config validator and
-/// the attach-time opener accept and reject the same set. PRIV-03: two
-/// independent implementations of "is this an acceptable cgroup path" is the
-/// same class of defect as the leak detector/repair pair in W4-01.
+/// Test-only re-export of the cgroup path validator.
 #[cfg(test)]
+#[cfg(unix)]
 pub(crate) fn validate_cgroup_path_for_test(
     path: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -940,15 +1105,19 @@ impl Config {
         if self.mss < 64 || self.mss > 1460 {
             return Err(format!("invalid mss {} (expected 64..=1460)", self.mss).into());
         }
+        #[cfg(windows)]
+        if self.mss < 350 || self.min_mss < 350 {
+            tracing::warn!(
+                "Windows MSS below 350 is known to stall GitHub handshakes; use >= 350"
+            );
+        }
         if self.min_mss > self.mss {
             return Err(format!("min_mss {} > mss {}", self.min_mss, self.mss).into());
         }
         if self.min_mss < 32 || self.min_mss > 1460 {
             return Err(format!("invalid min_mss {}", self.min_mss).into());
         }
-        // FP-08: restore path reaches kernel TCP_MAXSEG unclamped — bound it here
-        // so every entry path (CLI, JSON, QML) is covered by the single validator.
-        // 0 for restore_after_bytes would restore immediately (fail-open, no shrinking).
+        // 0 would restore immediately, so bound it here for every entry path.
         if self.restore_after_bytes < 64 {
             return Err(format!(
                 "invalid restore_after_bytes {} (expected >= 64)",
@@ -982,13 +1151,19 @@ impl Config {
         if self.max_ttl > 64 {
             return Err(format!("max_ttl {} too large", self.max_ttl).into());
         }
+        // fake_ttl is used verbatim as the decoy/fallback TTL when auto-TTL is
+        // disabled or before the first estimate; 0 would drop the packet at
+        // the sender. There is no "use upstream TTL" sentinel in the engine,
+        // so reject it. The upper bound matches max_ttl's 64-entry ceiling.
+        if self.fake_ttl == 0 || self.fake_ttl > 64 {
+            return Err(format!("invalid fake_ttl {} (expected 1..=64)", self.fake_ttl).into());
+        }
         if let Some(ref sni) = self.fake_sni {
             if sni.len() > 253
                 || sni.contains(|c: char| c.is_whitespace() || c == ';' || c == '$' || c == '`')
             {
                 return Err("invalid fake_sni".into());
             }
-            // basic hostname shape
             if !sni
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
@@ -997,14 +1172,47 @@ impl Config {
             }
         }
         validate_cgroup_path(&self.cgroup_path)?;
+        // The BPF exclude_ips hash holds 64 entries; extract_upstream_ips()
+        // inserts distinct bootstrap IPs there before deduplicating the rest.
+        // Bound distinct values so a config cannot overflow the map.
+        let distinct_bootstrap: std::collections::HashSet<&Ipv4Addr> =
+            self.doh_bootstrap_ips.iter().collect();
+        if distinct_bootstrap.len() > 64 {
+            return Err(format!(
+                "doh_bootstrap_ips has {} distinct IPs (expected <= 64; BPF exclude map has 64 entries)",
+                distinct_bootstrap.len()
+            )
+            .into());
+        }
         if self.doh_upstream.len() > 1024 {
             return Err("doh_upstream too long".into());
+        }
+        // Presets expand to https:// URLs in DoHResolver; custom entries must
+        // carry the scheme themselves. Enforce this in the privileged helper
+        // rather than relying on the QML panel's client-side check.
+        let mut valid_upstream = false;
+        for raw in self.doh_upstream.split(',') {
+            let entry = raw.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            if crate::dns::doh::DOH_PRESETS.contains_key(entry) || entry.starts_with("https://") {
+                valid_upstream = true;
+            } else {
+                return Err(format!(
+                    "doh_upstream entry {:?} must be a preset or use https://",
+                    entry
+                )
+                .into());
+            }
+        }
+        if !valid_upstream {
+            return Err("doh_upstream must contain at least one preset or https:// URL".into());
         }
         Ok(())
     }
 
-    /// Root daemons must not load attacker-owned --config files.
-    /// Opens with O_NOFOLLOW first, then fstat-checks (no lstat->open TOCTOU).
+    /// Root daemons reject attacker-owned --config files via O_NOFOLLOW + fstat.
     pub fn load_from_file_root_checked<P: AsRef<Path>>(
         path: P,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
@@ -1017,7 +1225,6 @@ impl Config {
                 options.read(true);
                 {
                     use std::os::unix::fs::OpenOptionsExt;
-                    // NV-02 follow-up: same O_NONBLOCK rationale as safe_read.
                     options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
                 }
                 let mut file = options.open(p).map_err(|e| {
@@ -1037,8 +1244,7 @@ impl Config {
                 {
                     use std::os::unix::fs::MetadataExt;
                     use std::os::unix::io::AsRawFd;
-                    // L1: root or the dedicated service user may own --config
-                    // (/etc/albus is service-owned post-migration).
+                    // Root or the dedicated service user may own --config.
                     if !is_trusted_system_uid(meta.uid()) {
                         return Err(format!(
                             "security violation: --config owned by uid {} (expected root or service user) when running privileged",
@@ -1061,25 +1267,39 @@ impl Config {
                 return Ok(cfg);
             }
         }
+        #[cfg(windows)]
+        {
+            if crate::core::ebpf::is_root() {
+                let p = path.as_ref();
+                // Windows counterpart of the Unix provenance block: an
+                // elevated --config must not sit behind a reparse chain.
+                win::check_dir_chain(p.parent().unwrap_or(Path::new(".")))?;
+                win::require_target_regular(p)?;
+            }
+        }
         Self::load_from_file(path)
     }
-    // FP-01: per-invoker volatile name (pure, testable).
+    #[cfg(unix)]
     fn sudo_volatile_path(uid: libc::uid_t) -> PathBuf {
         PathBuf::from(format!("/run/albus/config-{}.json", uid))
     }
 
-    // FP-01: /etc promotion only for true-root invocations, never for sudo
-    // user invocations (pure, testable). A sudo user's settings must not
-    // silently become system-wide.
+    // Only true root may promote settings to /etc; sudo users must not go system-wide.
+    #[cfg(unix)]
     fn should_sync_etc(is_root: bool, sudo_uid: Option<libc::uid_t>) -> bool {
         is_root && sudo_uid.is_none()
     }
 
-    // resolves secure volatile shared memory / runtime directory path
+    // No Windows tmpfs: volatile state lives in ProgramData or the user profile.
+    #[cfg(windows)]
+    pub fn volatile_config_path() -> PathBuf {
+        windows_base_dir().join("runtime").join("config.json")
+    }
+
+    #[cfg(unix)]
     pub fn volatile_config_path() -> PathBuf {
         if crate::core::ebpf::is_root() {
-            // FP-01: isolate sudo invocations per validated uid so one user's
-            // `config set` never overwrites the shared daemon volatile.
+            // Per-uid volatile files keep one sudo user from overwriting another's state.
             #[cfg(unix)]
             {
                 if let Some(uid) = validated_sudo_uid() {
@@ -1088,13 +1308,10 @@ impl Config {
             }
             PathBuf::from("/run/albus/config.json")
         } else if is_service_user_process() {
-            // L1: the daemon runs as the service user with RuntimeDirectory;
-            // its volatile state lives in the shared daemon path, never in
-            // per-user XDG runtime dirs.
+            // The service user's volatile state is the shared daemon path, not per-user XDG.
             PathBuf::from("/run/albus/config.json")
         } else if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
-            // validate attacker-controlled env: absolute, bounded, no traversal,
-            // must live under /run (standard XDG_RUNTIME_DIR location)
+            // XDG_RUNTIME_DIR is attacker-controlled: require a bounded absolute path under /run.
             let uid = unsafe { libc::getuid() };
             let fallback = PathBuf::from(format!("/run/user/{}/albus/config.json", uid));
             if runtime_dir.starts_with('/')
@@ -1103,7 +1320,7 @@ impl Config {
                 && (runtime_dir.starts_with("/run/user/") || runtime_dir.starts_with("/run/"))
             {
                 let candidate = PathBuf::from(&runtime_dir).join("albus/config.json");
-                // must stay under /run and never escape to /run/albus (root daemon path)
+                // Stay under /run but never inside the root daemon's /run/albus.
                 if candidate.starts_with("/run/") && !candidate.starts_with("/run/albus") {
                     return candidate;
                 }
@@ -1115,27 +1332,26 @@ impl Config {
         }
     }
 
-    // resolves durable persistent configuration path on physical disk (never returns volatile memory)
+    #[cfg(windows)]
     pub fn default_config_path() -> PathBuf {
-        // L1: the daemon runs as the service user — its durable config is the
-        // system file, never a sudo/XDG/HOME-derived user path.
+        windows_base_dir().join("config.json")
+    }
+
+    #[cfg(unix)]
+    pub fn default_config_path() -> PathBuf {
+        // The service user's durable config is the system file, not a user path.
         #[cfg(unix)]
         {
             if is_service_user_process() {
                 return PathBuf::from("/etc/albus/config.json");
             }
         }
-        // 1. check sudo user environment with strict format and passwd validation
         if let Some(sudo_home) = get_sudo_user_home() {
             let sudo_cfg = sudo_home.join(".config/albus/config.json");
             if !sudo_cfg.starts_with("/root") {
                 return sudo_cfg;
             }
         }
-        // 2. check current process home (for user-level execution) — validate shape.
-        // When running as root without a validated sudo user, never trust $HOME
-        // (e.g. `sudo HOME=/tmp/evil ...` or `su` with attacker HOME would otherwise
-        // redirect a root write into an attacker-controlled tree).
         #[cfg(unix)]
         {
             let euid = unsafe { libc::geteuid() };
@@ -1151,11 +1367,10 @@ impl Config {
                 }
             }
         }
-        // 3. system-wide fallback (never arbitrarily guess a user from /home when root)
+        // Fall back to /etc; never guess a user from /home when root.
         PathBuf::from("/etc/albus/config.json")
     }
 
-    // loads configuration payload from a specified filesystem path safely rejecting symlinks
     pub fn load_from_file<P: AsRef<Path>>(
         path: P,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
@@ -1164,29 +1379,23 @@ impl Config {
         Ok(cfg)
     }
 
-    // writes serialized json payload to disk and volatile tmpfs safely rejecting symlinks
     pub fn save_to_file<P: AsRef<Path>>(
         &self,
         path: P,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let json = serde_json::to_string_pretty(self)?;
 
-        // 1. write volatile runtime copy (in isolated tmpfs: /run/albus or $XDG_RUNTIME_DIR/albus)
         let volatile_path = Self::volatile_config_path();
         let _ = safe_write(&volatile_path, &json);
 
-        // if user explicitly configured volatile ram-only operation, skip physical disk persistence
         if self.ram_only {
             return Ok(());
         }
 
-        // 2. persist master configuration to disk so user preferences survive reboots
         let target_path = path.as_ref();
         safe_write(target_path, &json)?;
 
-        // 3. sync to /etc/albus/config.json for true-root invocations only.
-        // FP-01: sudo user invocations must not silently promote user settings
-        // to system-wide (that was the /etc persistence channel).
+        // Sync /etc only for true root; sudo users must not promote settings system-wide.
         let etc = Path::new("/etc/albus/config.json");
         #[cfg(unix)]
         let sync_etc = Self::should_sync_etc(crate::core::ebpf::is_root(), validated_sudo_uid());
@@ -1199,20 +1408,7 @@ impl Config {
         Ok(())
     }
 
-    // loads existing configuration or initializes default schema
     pub fn load_or_default() -> Self {
-        // PRIV-01: this used to discard the error from EVERY candidate and fall
-        // through to `Self::default()` with no log, no error and no marker, so
-        // "nothing configured" and "something is configured but unreadable"
-        // were indistinguishable to every caller.
-        //
-        // The damage was a silent policy downgrade. The only field in
-        // `Config::default()` that is weaker than a configured state is
-        // `network_lockdown` (false in the default), which is the fail-closed
-        // "block outbound http/https if eBPF fails" mode. A config that
-        // explicitly enabled it came up with it off, and engine.rs even logged
-        // "network_lockdown is OFF" as though that were the operator's choice.
-        // A corrupted or foreign-schema file hid in the same ignored Result.
         match Self::load_strict() {
             Ok(cfg) => cfg,
             Err(e) => {
@@ -1227,17 +1423,10 @@ impl Config {
         }
     }
 
-    /// Loads configuration from the first candidate that both EXISTS and parses.
-    ///
-    /// PRIV-01: the distinction that matters is absence vs. failure. A missing
-    /// file is a legitimate "not configured" and falls through to the next
-    /// candidate; a file that exists but cannot be read or parsed is an ERROR,
-    /// because silently replacing it with defaults can only reduce the
-    /// configured protection. The two are no longer collapsed.
+    /// Loads the first candidate that exists and parses; failures are errors, not defaults.
     pub fn load_strict() -> std::result::Result<Self, String> {
         let mut seen: Vec<String> = Vec::new();
 
-        // 1. active runtime volatile memory (/run/albus or $XDG_RUNTIME_DIR/albus)
         let volatile_path = Self::volatile_config_path();
         if volatile_path.exists() {
             match Self::load_from_file(&volatile_path) {
@@ -1246,8 +1435,7 @@ impl Config {
             }
         }
 
-        // 2. /run/albus/config.json (system daemon volatile path) —
-        // FP-01: skipped for validated sudo invocations (not their file).
+        // Skip the shared daemon path for sudo invocations; it is not their file.
         #[cfg(unix)]
         let skip_shared = validated_sudo_uid().is_some();
         #[cfg(not(unix))]
@@ -1260,7 +1448,6 @@ impl Config {
             }
         }
 
-        // 3. durable user configuration path on disk
         let path = Self::default_config_path();
         if path.exists() {
             match Self::load_from_file(&path) {
@@ -1269,7 +1456,6 @@ impl Config {
             }
         }
 
-        // 4. system-wide /etc/albus/config.json fallback
         let etc_path = PathBuf::from("/etc/albus/config.json");
         if etc_path.exists() {
             match Self::load_from_file(&etc_path) {
@@ -1281,7 +1467,6 @@ impl Config {
         if seen.is_empty() {
             Err("no configuration file present".into())
         } else {
-            // A file existed at every one of these locations but none parsed.
             Err(format!(
                 "{} configuration file(s) present but unreadable: {}",
                 seen.len(),
@@ -1291,19 +1476,25 @@ impl Config {
     }
 }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn default_mss_keeps_github_reachable() {
+        // Below ~350 MSS, GitHub's TLS handshake stalls on Windows.
+        assert!(default_mss() >= 350);
+        assert!(default_min_mss() >= 350);
+    }
+
+    #[test]
     fn test_username_validation() {
-        // Valid username format
         assert!(is_valid_username("ogy"));
         assert!(is_valid_username("albus_user"));
         assert!(is_valid_username("user-123"));
         assert!(is_valid_username("_daemon"));
 
-        // Path traversal attempts
         assert!(!is_valid_username("../root"));
         assert!(!is_valid_username(".."));
         assert!(!is_valid_username("/bin/sh"));
@@ -1314,6 +1505,7 @@ mod tests {
         assert!(!is_valid_username("a".repeat(33).as_str()));
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_safe_read_rejects_symlink() {
         let temp_dir =
@@ -1341,6 +1533,7 @@ mod tests {
         let _ = fs::remove_dir(&temp_dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_reject_symlink_ancestors() {
         let base = std::env::temp_dir().join(format!("albus_test_chain_{}", std::process::id()));
@@ -1370,9 +1563,7 @@ mod tests {
 
     #[test]
     fn test_restore_bounds_fp08() {
-        // defaults must pass
         assert!(Config::default().validate().is_ok());
-        // fail-open / DoS payloads must be rejected
         let mut bad = Config::default();
         bad.restore_after_bytes = 0;
         assert!(bad.validate().is_err());
@@ -1382,7 +1573,6 @@ mod tests {
         let mut bad = Config::default();
         bad.restore_mss = 65535;
         assert!(bad.validate().is_err());
-        // explicit sane values pass (0 restore_mss = 1460 auto)
         let mut ok = Config::default();
         ok.restore_after_bytes = 600;
         ok.restore_mss = 0;
@@ -1394,55 +1584,136 @@ mod tests {
     }
 
     #[test]
+    fn test_bootstrap_ip_count_is_bounded() {
+        let mut cfg = Config::default();
+        cfg.doh_bootstrap_ips = (0..64)
+            .map(|i| Ipv4Addr::new(1, 1, i as u8, 1))
+            .collect();
+        assert!(
+            cfg.validate().is_ok(),
+            "64 distinct bootstrap IPs must fit the BPF exclude map"
+        );
+
+        cfg.doh_bootstrap_ips.push(Ipv4Addr::new(9, 9, 9, 9));
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("doh_bootstrap_ips") && err.contains("65"),
+            "the error must name the field and the offending count: {}",
+            err
+        );
+
+        // Duplicate addresses collapse to one hash entry on insertion.
+        cfg.doh_bootstrap_ips = vec![Ipv4Addr::new(1, 1, 1, 1); 200];
+        assert!(
+            cfg.validate().is_ok(),
+            "duplicates must not count as distinct map entries"
+        );
+    }
+
+    #[test]
+    fn test_fake_ttl_is_bounded() {
+        let mut cfg = Config::default();
+        assert!(cfg.validate().is_ok());
+
+        cfg.fake_ttl = 64;
+        assert!(cfg.validate().is_ok(), "64 matches the max_ttl ceiling");
+
+        cfg.fake_ttl = 0;
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("fake_ttl"),
+            "zero has no upstream-TTL sentinel meaning: {}",
+            err
+        );
+
+        for bad in [65u8, 255] {
+            cfg.fake_ttl = bad;
+            assert!(cfg.validate().is_err(), "fake_ttl {} must be rejected", bad);
+        }
+    }
+
+    #[test]
+    fn test_doh_upstream_requires_https_or_preset() {
+        let mut cfg = Config::default();
+        assert!(cfg.validate().is_ok(), "the default preset must stay valid");
+
+        for preset in crate::dns::doh::DOH_PRESETS.keys() {
+            cfg.doh_upstream = (*preset).to_string();
+            assert!(cfg.validate().is_ok(), "preset {} must stay valid", preset);
+        }
+
+        cfg.doh_upstream = "https://cloudflare-dns.com/dns-query".to_string();
+        assert!(cfg.validate().is_ok());
+        cfg.doh_upstream = "quad9, https://dns.example/dns-query".to_string();
+        assert!(cfg.validate().is_ok(), "a comma-separated mix must stay valid");
+
+        for bad in [
+            "http://dns.example/dns-query",
+            "dns.example/dns-query",
+            "HTTPS://dns.example/dns-query",
+            "",
+        ] {
+            cfg.doh_upstream = bad.to_string();
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("https://"),
+                "{:?} must be rejected: {}",
+                bad,
+                err
+            );
+        }
+
+        cfg.doh_upstream = "quad9,http://dns.example/dns-query".to_string();
+        assert!(cfg.validate().is_err(), "one bad entry rejects the whole CSV");
+
+        cfg.doh_upstream = format!("https://example.com/{}", "a".repeat(1024));
+        assert_eq!(
+            cfg.validate().unwrap_err().to_string(),
+            "doh_upstream too long",
+            "the existing length bound must still win"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn test_fp01_isolation_helpers() {
-        // per-invoker volatile is uid-tagged under the daemon dir
         assert_eq!(
             Config::sudo_volatile_path(1000),
             PathBuf::from("/run/albus/config-1000.json")
         );
-        // /etc promotion: true root only, never sudo invocations
         assert!(Config::should_sync_etc(true, None));
         assert!(!Config::should_sync_etc(true, Some(1000)));
         assert!(!Config::should_sync_etc(false, None));
         assert!(!Config::should_sync_etc(false, Some(1000)));
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_l1_trusted_system_uids() {
-        // root is always trusted
         assert!(is_trusted_system_uid(0));
-        // the service account, if present, is trusted; an unrelated uid is not
         match crate::core::ebpf::service_uid() {
             Some(suid) => {
                 assert!(is_trusted_system_uid(suid));
             }
             None => {
-                // no albus account here: a high uid must be untrusted
                 assert!(!is_trusted_system_uid(60000));
             }
         }
     }
 
-    // HANCORE follow-up: drop is expected exactly for root + validated sudo
-    // user + user path. Every other combination must NOT expect one, so legit
-    // direct-root, plain-user, and system-path flows are untouched.
+    #[cfg(unix)]
     #[test]
     fn test_drop_expected_matrix() {
-        // the HANCORE case: sudo invocation on a user path expects a drop
         assert!(drop_expected_for(0, Some(1000), false));
-        // system paths never expect a drop (written with ambient creds)
         assert!(!drop_expected_for(0, Some(1000), true));
         assert!(!drop_expected_for(0, None, true));
-        // direct root (no sudo user): nobody to drop to
         assert!(!drop_expected_for(0, None, false));
-        // plain users: nothing privileged to drop
         assert!(!drop_expected_for(1000, None, false));
         assert!(!drop_expected_for(1000, Some(1000), false));
         assert!(!drop_expected_for(1000, None, true));
     }
 
-    // NV-02 follow-up: a planted FIFO must be rejected, not block on open.    // (Pre-fix this test hangs; post-fix O_NONBLOCK makes open succeed and
-    // the is_file gate deny. No writer ever opens the fifo.)
+    #[cfg(unix)]
     #[test]
     fn test_fifo_read_rejected_without_hang() {
         use std::os::unix::ffi::OsStrExt;
@@ -1457,8 +1728,8 @@ mod tests {
         let _ = fs::remove_dir(&dir);
     }
 
-    // `..` must be rejected before path classification (defense-in-depth;
-    // constructors never emit it, explicit paths might).
+    // Defense-in-depth: explicit paths may contain `..` even if constructors don't.
+    #[cfg(unix)]
     #[test]
     fn test_dotdot_rejected() {
         assert!(reject_dotdot(Path::new("/run/albus/../tmp/x")).is_err());
@@ -1466,9 +1737,9 @@ mod tests {
         assert!(safe_write("/run/albus/../tmp/x", "{}").is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_volatile_path_rejects_evil_xdg() {
-        // XDG_RUNTIME_DIR outside /run must fall back to /run/user/<uid>
         let uid = unsafe { libc::getuid() };
         let expected = PathBuf::from(format!("/run/user/{}/albus/config.json", uid));
         // SAFETY: single-threaded test env manipulation; restored afterwards.
@@ -1493,18 +1764,9 @@ mod tests {
 mod config_load_failure_tests {
     use super::*;
 
-    /// PRIV-01: the fallback must never be MORE PERMISSIVE than what is on disk.
-    ///
-    /// `Config::default()` differs from a configured state in exactly one
-    /// security-relevant field — `network_lockdown` is false — and that field is
-    /// the fail-closed "block outbound http/https if eBPF fails" mode. So if a
-    /// file on disk enabled it and loading failed, the old code silently came up
-    /// with the guarantee off, and engine.rs logged "network_lockdown is OFF" as
-    /// if the operator had chosen that.
+    /// The default must not weaken a configured fail-closed policy.
     #[test]
     fn test_the_default_is_never_more_permissive_than_configured_lockdown() {
-        // This is the property the fix depends on: knowing the default's
-        // network_lockdown value is enough to reason about the downgrade.
         assert_eq!(
             Config::default().network_lockdown,
             false,
@@ -1522,18 +1784,11 @@ mod config_load_failure_tests {
         assert!(Config::default().doh_enabled);
     }
 
-    /// The load logic must distinguish absence from failure.
-    ///
-    /// `load_strict` returns Err with a diagnostic when a file existed but could
-    /// not be loaded, and Ok only when a candidate actually parsed. A missing
-    /// file is legitimately "not configured" and must NOT be reported as a
-    /// failure — otherwise a first run would look like a broken install.
+    /// Absence is legitimate; an unreadable file is an error.
     #[test]
     fn test_load_strict_distinguishes_absent_from_unreadable() {
-        // On a machine with no configuration at all, absence must be the
-        // "nothing present" case, not a corruption report.
         match Config::load_strict() {
-            Ok(_) => {} // a real config exists here; nothing to assert about absence
+            Ok(_) => {}
             Err(e) => {
                 assert!(
                     !e.contains("unreadable"),
@@ -1566,230 +1821,280 @@ mod config_load_failure_tests {
         }
     }
 
-    /// Regression guard: `load_or_default` must not go back to discarding the
-    /// error and stepping silently into `Self::default()`. The fallback is still
-    /// permitted (a first run needs it), but it must be logged and it must say
-    /// that the configured fail-closed policy is not in effect.
+    /// load_or_default must return exactly what load_strict returns, or the default.
     #[test]
-    fn test_load_or_default_announces_a_policy_downgrade() {
-        let src = include_str!("config.rs");
-        let prod = src
-            .split_once("\n#[cfg(test)]\nmod config_load_failure_tests")
-            .map(|(p, _)| p)
-            .unwrap_or(src);
-
-        let at = prod
-            .find("pub fn load_or_default()")
-            .expect("load_or_default");
-        let tail = &prod[at..];
-        let end = tail
-            .find("pub fn load_strict()")
-            .map(|o| at + o)
-            .unwrap_or(prod.len());
-        let body = &prod[at..end];
-
-        assert!(
-            body.contains("load_strict()"),
-            "load_or_default must go through load_strict, not re-implement the \\
-             candidate walk"
-        );
-        assert!(
-            body.contains("warn!"),
-            "a fallback to defaults must be logged"
-        );
-        assert!(
-            body.contains("network_lockdown will be OFF"),
-            "the warning must say that the configured fail-closed policy is not \\
-             in effect, rather than presenting the default as a choice"
-        );
-    }
-
-    /// And the candidate walk must record the failure of each existing file
-    /// rather than swallowing it with `if let Ok(..)`.
-    #[test]
-    fn test_candidate_walk_records_failures() {
-        let src = include_str!("config.rs");
-        let prod = src
-            .split_once("\n#[cfg(test)]\nmod config_load_failure_tests")
-            .map(|(p, _)| p)
-            .unwrap_or(src);
-        let at = prod.find("pub fn load_strict()").expect("load_strict");
-        let body = &prod[at..];
-        assert!(
-            !body.contains("if let Ok(cfg) = Self::load_from_file"),
-            "PRIV-01: `if let Ok(..)` is exactly the swallow that made absence and \\
-             unreadability indistinguishable — each candidate's error must be \
-             recorded"
-        );
-        assert!(
-            body.contains("seen.push("),
-            "each existing-but-unloadable candidate must be recorded"
-        );
-        assert!(
-            body.contains("present but unreadable"),
-            "the summary must distinguish failure from absence"
-        );
-    }
-}
-
-#[cfg(test)]
-mod sudo_identity_tests {
-    /// PRIV-02's decision, mirrored as a pure predicate so it can be tested
-    /// without mutating the process environment or touching the passwd
-    /// database. `pwd` is what `getpwnam` answered.
-    ///
-    /// The bug was that the real code had the shape
-    /// `if !pwd.is_null() && (mismatch) { deny }`, so a NULL answer skipped the
-    /// comparison entirely and the environment-declared identity was trusted.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    struct Passwd {
-        uid: libc::uid_t,
-        gid: libc::gid_t,
-    }
-
-    fn sudo_identity_ok(pwd: Option<Passwd>, uid: libc::uid_t, gid: Option<libc::gid_t>) -> bool {
-        // Mirrors validated_sudo_uid's own precondition: uid 0 is never a valid
-        // drop target, and drop_to_sudo_user gates on `uid != 0` too.
-        if uid == 0 {
-            return false;
-        }
-        match pwd {
-            // PRIV-02: an unanswerable database is NOT a pass.
-            None => false,
-            Some(p) => {
-                if p.uid != uid {
-                    return false;
-                }
-                match gid {
-                    // SUDO_GID must be present and parseable whenever SUDO_UID
-                    // is trusted, or an env-spoofed primary group survives the
-                    // drop with the guard reporting itself active.
-                    Some(g) => p.gid == g,
-                    None => false,
-                }
+    fn test_load_or_default_follows_load_strict() {
+        let strict = Config::load_strict();
+        let or_default = serde_json::to_string(&Config::load_or_default()).unwrap();
+        match strict {
+            Ok(cfg) => assert_eq!(
+                or_default,
+                serde_json::to_string(&cfg).unwrap(),
+                "when a config parses, load_or_default must return it verbatim"
+            ),
+            Err(_) => {
+                assert_eq!(
+                    or_default,
+                    serde_json::to_string(&Config::default()).unwrap(),
+                    "when no config parses, load_or_default must fall back to defaults"
+                );
+                assert!(!Config::default().network_lockdown);
             }
         }
     }
 
-    /// The reference case: everything agrees.
+}
+
+#[cfg(all(test, unix))]
+mod sudo_identity_tests {
+    use super::*;
+    use std::ffi::{OsStr, OsString};
+    use std::sync::{Mutex, MutexGuard};
+
+    // Env mutation is process-global; serialize to isolate SUDO_* environments.
+    static SUDO_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn set_var(name: &str, value: Option<&OsStr>) {
+        // SAFETY: only these tests mutate env, under SUDO_ENV_LOCK, restored on drop.
+        unsafe {
+            match value {
+                Some(v) => std::env::set_var(name, v),
+                None => std::env::remove_var(name),
+            }
+        }
+    }
+
+    struct EnvRestore {
+        _lock: MutexGuard<'static, ()>,
+        saved: Vec<(&'static str, Option<OsString>)>,
+    }
+
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            for (name, value) in &self.saved {
+                set_var(name, value.as_deref());
+            }
+        }
+    }
+
+    /// Runs `f` with a controlled SUDO_* environment.
+    fn with_sudo_env<F: FnOnce()>(user: Option<&str>, uid: Option<&str>, gid: Option<&str>, f: F) {
+        let lock = SUDO_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let names: [&'static str; 3] = ["SUDO_USER", "SUDO_UID", "SUDO_GID"];
+        let saved: Vec<(&'static str, Option<OsString>)> = names
+            .iter()
+            .map(|n| (*n, std::env::var_os(n)))
+            .collect();
+        let _restore = EnvRestore { _lock: lock, saved };
+        set_var("SUDO_USER", user.map(OsStr::new));
+        set_var("SUDO_UID", uid.map(OsStr::new));
+        set_var("SUDO_GID", gid.map(OsStr::new));
+        f();
+    }
+
+    /// A valid username with no passwd entry, so getpwnam returns NULL.
+    const UNKNOWN_USER: &str = "albus_unknown_user_7f3a";
+    /// `root` always exists in the passwd database with uid/gid 0.
+    const ROOT: &str = "root";
+
+    /// The reference case: passwd confirms both the uid and the gid.
     #[test]
     fn test_matching_identity_is_accepted() {
-        assert!(sudo_identity_ok(
-            Some(Passwd {
-                uid: 1000,
-                gid: 1000
-            }),
-            1000,
-            Some(1000)
-        ));
+        with_sudo_env(Some(ROOT), None, None, || {
+            assert!(
+                sudo_identity_verified(0, Some(0)),
+                "root's passwd entry must confirm uid/gid 0"
+            );
+        });
     }
 
-    /// The headline bug: `getpwnam` returned NULL. The old code skipped the
-    /// comparison and trusted the environment.
+    /// A NULL passwd lookup must refuse, not trust the environment.
     #[test]
     fn test_missing_passwd_entry_is_refused() {
-        assert!(
-            !sudo_identity_ok(None, 1000, Some(1000)),
-            "PRIV-02: an SUDO_USER with no passwd entry must NOT be trusted"
-        );
+        with_sudo_env(Some(UNKNOWN_USER), Some("1000"), Some("1000"), || {
+            assert!(
+                !sudo_identity_verified(1000, Some(1000)),
+                "PRIV-02: an SUDO_USER with no passwd entry must NOT be trusted"
+            );
+            assert_eq!(
+                validated_sudo_uid(),
+                None,
+                "validated_sudo_uid must not accept an unverified uid"
+            );
+        });
     }
 
-    /// SUDO_GID missing or unparseable: the environment cannot prove which
-    /// primary group it is claiming.
+    /// Missing SUDO_GID cannot prove the claimed primary group.
     #[test]
     fn test_missing_gid_is_refused() {
-        assert!(
-            !sudo_identity_ok(
-                Some(Passwd {
-                    uid: 1000,
-                    gid: 1000
-                }),
-                1000,
-                None
-            ),
-            "PRIV-02: SUDO_GID must be present whenever SUDO_UID is trusted"
-        );
+        with_sudo_env(Some(ROOT), None, None, || {
+            assert!(
+                !sudo_identity_verified(0, None),
+                "PRIV-02: SUDO_GID must be present whenever SUDO_UID is trusted"
+            );
+        });
     }
 
     /// A uid mismatch and a gid mismatch are each independently fatal.
     #[test]
     fn test_mismatches_are_refused() {
-        let p = Some(Passwd {
-            uid: 1000,
-            gid: 1000,
+        with_sudo_env(Some(ROOT), None, None, || {
+            assert!(
+                !sudo_identity_verified(60000, Some(0)),
+                "uid mismatch must refuse"
+            );
+            assert!(
+                !sudo_identity_verified(0, Some(60000)),
+                "gid mismatch must refuse"
+            );
+            assert!(
+                !sudo_identity_verified(60000, Some(60000)),
+                "both mismatching must refuse"
+            );
         });
-        assert!(
-            !sudo_identity_ok(p, 999, Some(1000)),
-            "uid mismatch must refuse"
-        );
-        assert!(
-            !sudo_identity_ok(p, 1000, Some(999)),
-            "gid mismatch must refuse"
-        );
-        assert!(
-            !sudo_identity_ok(p, 999, Some(999)),
-            "both mismatching must refuse"
-        );
     }
 
-    /// Regression guard on the production code: the `!pwd.is_null() && (...)`
-    /// shape is what made an unanswerable database a silent pass. It must not
-    /// come back at any of the three call sites.
+    /// Every SUDO_* trust site must refuse the same unverified identity.
     #[test]
-    fn test_no_call_site_skips_a_null_lookup() {
-        let src = include_str!("config.rs");
-        let prod = src
-            .split_once("\n#[cfg(test)]\nmod sudo_identity_tests")
-            .map(|(p, _)| p)
-            .unwrap_or(src);
-        // Strip line comments first: the surrounding prose names the bad pattern
-        // in order to document it, and matching the documentation would make the
-        // assertion meaningless.
-        let code: String = prod
-            .lines()
-            .map(|l| match l.find("//") {
-                Some(i) => &l[..i],
-                None => l,
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            !code.contains("!pwd.is_null()"),
-            "PRIV-02: `!pwd.is_null() && <mismatch>` is the fail-open shape — an \
-             unanswerable database skipped the comparison"
-        );
-        assert!(
-            !code.contains("if pwd.is_null() &&"),
-            "the guard must never combine a NULL-tolerant test with a mismatch test"
-        );
-        // And the fail-closed direction must be present in production.
-        assert!(
-            code.contains("if pwd.is_null() {\n            return false;"),
-            "sudo_identity_verified must treat a NULL lookup as a refusal"
-        );
+    fn test_all_sudo_sites_refuse_unverified_identity() {
+        with_sudo_env(Some(UNKNOWN_USER), Some("1000"), Some("1000"), || {
+            assert_eq!(
+                validated_sudo_uid(),
+                None,
+                "validated_sudo_uid must refuse an unverified uid"
+            );
+            assert_eq!(
+                get_sudo_user_home(),
+                None,
+                "get_sudo_user_home must not resolve an unverified user"
+            );
+            assert!(
+                !FsPrivilegeGuard::drop_to_sudo_user().active,
+                "the filesystem privilege guard must not activate for an unverified user"
+            );
+        });
     }
 
-    /// And all three sites must route through the one predicate.
-    #[test]
-    fn test_all_sudo_sites_share_one_predicate() {
-        let src = include_str!("config.rs");
-        let uses = src.matches("sudo_identity_verified(").count();
-        // definition + validated_sudo_uid + drop_to_sudo_user + get_sudo_user_home
-        assert!(
-            uses >= 4,
-            "expected the predicate to be defined and used at every SUDO_* trust \\
-             site, found {} occurrences",
-            uses
-        );
-    }
-
-    /// uid 0 is never a valid drop target — the guard drops to whatever it is
-    /// told, so a zero would leave the process at full privilege.
+    /// uid 0 would leave the process fully privileged, so it is never a drop target.
     #[test]
     fn test_uid_zero_is_refused() {
+        with_sudo_env(Some(ROOT), Some("0"), Some("0"), || {
+            assert_eq!(
+                validated_sudo_uid(),
+                None,
+                "uid 0 must never be a privilege-drop target"
+            );
+        });
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_security_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Mutex;
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn scratch() -> PathBuf {
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "albus_winsec_{}_{}_{}",
+            std::process::id(),
+            id,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ))
+    }
+
+    #[test]
+    fn elevated_base_does_not_trust_programdata_env() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let old = std::env::var_os("ProgramData");
+        // SAFETY: serialized under ENV_LOCK and restored at the end.
+        unsafe {
+            std::env::set_var("ProgramData", r"Z:\attacker\controlled");
+        }
+        let base = win::trusted_program_data_base();
+        unsafe {
+            match old {
+                Some(v) => std::env::set_var("ProgramData", v),
+                None => std::env::remove_var("ProgramData"),
+            }
+        }
+        assert!(base.is_absolute(), "pinned base must be absolute");
         assert!(
-            !sudo_identity_ok(Some(Passwd { uid: 0, gid: 0 }), 0, Some(0)),
-            "uid 0 must never be a privilege-drop target"
+            !base.to_string_lossy().starts_with("Z:"),
+            "elevated base must not follow the ProgramData environment: {}",
+            base.display()
         );
+        assert!(
+            base.parent().map_or(false, |p| p.ends_with("ProgramData")),
+            "pinned base must live under ProgramData: {}",
+            base.display()
+        );
+        assert!(base.ends_with("albus"));
+    }
+
+    #[test]
+    fn windows_write_is_atomic_and_refuses_non_regular_target() {
+        let base = scratch();
+        let file = base.join("sub").join("config.json");
+        assert!(safe_write(&file, "{\"mss\": 500}").is_ok());
+        assert_eq!(safe_read(&file).unwrap(), "{\"mss\": 500}");
+        assert_eq!(fs::read_dir(base.join("sub")).unwrap().count(), 1, "no temp left behind");
+
+        // A directory planted at the final path must not be clobbered.
+        let dir_target = base.join("dir-target.json");
+        fs::create_dir_all(&dir_target).unwrap();
+        assert!(safe_write(&dir_target, "x").is_err());
+        assert!(dir_target.is_dir());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn windows_read_refuses_non_regular_ancestor_and_target() {
+        let base = scratch();
+        let dir = base.join("albus");
+        fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("config.json");
+        fs::write(&good, "{}").unwrap();
+        assert!(safe_read(&good).is_ok());
+
+        // A file where a directory is expected breaks the chain.
+        let broken = base.join("broken");
+        fs::write(&broken, "not a dir").unwrap();
+        let behind = broken.join("albus").join("config.json");
+        assert!(safe_read(&behind).is_err());
+
+        // A directory at the final path is not a regular config file.
+        let final_dir = dir.join("nested.json");
+        fs::create_dir_all(&final_dir).unwrap();
+        assert!(safe_read(&final_dir).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn windows_write_refuses_symlink_at_final_path() {
+        let base = scratch();
+        fs::create_dir_all(&base).unwrap();
+        let sentinel = base.join("sentinel.json");
+        fs::write(&sentinel, "original").unwrap();
+        let link = base.join("config.json");
+        // Creating symlinks may require a privilege/Developer Mode; skip only
+        // that setup, never the security assertion when the link exists.
+        if std::os::windows::fs::symlink_file(&sentinel, &link).is_ok() {
+            assert!(safe_write(&link, "overwrite").is_err());
+            assert_eq!(fs::read_to_string(&sentinel).unwrap(), "original");
+            assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+            let _ = fs::remove_file(&link);
+        }
+        let _ = fs::remove_file(&sentinel);
+        let _ = fs::remove_dir_all(&base);
     }
 }

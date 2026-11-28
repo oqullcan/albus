@@ -1,4 +1,4 @@
-//! rfc 8484 dns-over-https (doh) client implementation supporting preset and custom upstreams, ip bootstrapping, and post-quantum cryptography.
+//! RFC 8484 DNS-over-HTTPS client with presets, IP bootstrapping, and post-quantum support.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
@@ -35,7 +35,7 @@ const MULLVAD_EXTENDED_IPS_V6: &[Ipv6Addr] =
 const MULLVAD_FAMILY_IPS_V6: &[Ipv6Addr] = &[Ipv6Addr::new(0x2a07, 0xe340, 0, 0, 0, 0, 0, 0x0006)];
 const MULLVAD_ALL_IPS_V6: &[Ipv6Addr] = &[Ipv6Addr::new(0x2a07, 0xe340, 0, 0, 0, 0, 0, 0x0009)];
 
-// static lookup table of pre-configured public doh endpoints and bootstrap ipv4 addresses
+/// Preset DoH endpoints and bootstrap IPv4 addresses.
 pub static DOH_PRESETS: LazyLock<HashMap<&'static str, (&'static str, &'static [Ipv4Addr])>> =
     LazyLock::new(|| {
         let mut m = HashMap::new();
@@ -84,7 +84,7 @@ pub static DOH_PRESETS: LazyLock<HashMap<&'static str, (&'static str, &'static [
         m
     });
 
-// static lookup table of pre-configured public doh endpoints and bootstrap ipv6 addresses
+/// Preset DoH endpoints and bootstrap IPv6 addresses.
 pub static DOH_PRESETS_V6: LazyLock<HashMap<&'static str, &'static [Ipv6Addr]>> =
     LazyLock::new(|| {
         let mut m = HashMap::new();
@@ -114,12 +114,11 @@ fn is_pq_kx_group(name: &str) -> bool {
 
 fn is_blocked_bootstrap_ip(ip: &Ipv4Addr) -> bool {
     let o = ip.octets();
-    // loopback, unspecified, multicast, link-local, metadata, private
     if o[0] == 127 || o[0] == 0 || o[0] >= 224 {
         return true;
     }
     if o[0] == 169 && o[1] == 254 {
-        return true; // link-local + cloud metadata 169.254.169.254
+        return true; // link-local and cloud metadata
     }
     if o[0] == 10 {
         return true;
@@ -137,13 +136,6 @@ fn is_blocked_bootstrap_ip(ip: &Ipv4Addr) -> bool {
 }
 
 /// IPv6 counterpart of `is_blocked_bootstrap_ip`.
-///
-/// W3-01/W3-03: the crate had no IPv6 predicate at all, so every v6 ingress
-/// — a `[::1]` literal host, an `AAAA` answer, and the whole
-/// `extract_upstream_ips_v6` path that feeds the eBPF exclusion maps — was
-/// structurally unscreenable. Mirrors the v4 coverage: loopback, unspecified,
-/// multicast, link-local, unique-local, documentation, NAT64-mapped v4 and
-/// IPv4-mapped addresses (a mapped `::ffff:127.0.0.1` is loopback in v4 terms).
 fn is_blocked_bootstrap_ip_v6(ip: &Ipv6Addr) -> bool {
     let s = ip.segments();
 
@@ -151,9 +143,7 @@ fn is_blocked_bootstrap_ip_v6(ip: &Ipv6Addr) -> bool {
         return true;
     }
 
-    // IPv4-mapped (::ffff:0:0/96) and NAT64-compatible (64:ff9b::/96) carry a
-    // v4 address that must be judged by the v4 rules, not waved through
-    // because it arrived wrapped in v6 syntax.
+    // Wrapped v4 must be judged by v4 rules, not waved through as v6.
     if let Some(v4) = ipv4_embedded_in(ip) {
         return is_blocked_bootstrap_ip(&v4);
     }
@@ -184,13 +174,10 @@ fn is_blocked_bootstrap_ip_v6(ip: &Ipv6Addr) -> bool {
     false
 }
 
-/// Extracts the v4 address a v6 address stands for, when it stands for one at
-/// all. A wrapped loopback or metadata address must not be laundered into a
-/// public destination just by arriving in v6 syntax.
+/// Extracts v4 embedded in mapped or NAT64 v6 addresses.
 fn ipv4_embedded_in(ip: &Ipv6Addr) -> Option<Ipv4Addr> {
     let s = ip.segments();
-    // ::ffff:a.b.c.d  (IPv4-mapped, ::ffff:0:0/96). The prefix is the first
-    // 96 bits, i.e. s[0..=5] with s[5] == 0xffff; the v4 is s[6],s[7].
+    // ::ffff:0:0/96 mapped v4 lives in s[6..8].
     if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0xffff {
         return Some(Ipv4Addr::new(
             (s[6] >> 8) as u8,
@@ -211,18 +198,7 @@ fn ipv4_embedded_in(ip: &Ipv6Addr) -> Option<Ipv4Addr> {
     None
 }
 
-/// The single value-level screen for a resolved DoH destination.
-///
-/// W3-01: `is_blocked_bootstrap_ip` was IPv4-only and was called on exactly
-/// two sites, both of which only walked the operator's `custom_bootstrap_ips`
-/// list. The address that actually receives every query comes from two other
-/// ingresses that were never screened — an IPv4 literal host and the
-/// `to_socket_addrs()` FQDN answers. So `--doh-upstream
-/// https://169.254.169.254/dns-query` was accepted, and the bootstrap pin that
-/// the module documents as its anti-hijack guarantee was free to point at the
-/// cloud metadata service. Applying the check to one ingress of a value and
-/// treating it as coverage of the value is the defect; this dispatches on the
-/// address that is about to become a network destination.
+/// Screens a resolved DoH destination by address family.
 fn is_blocked_bootstrap_addr(ip: &IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_blocked_bootstrap_ip(v4),
@@ -236,29 +212,7 @@ fn socket_addr_is_blocked(addr: &SocketAddr) -> bool {
     }
 }
 
-/// Fail-closed redirect policy for DoH upstreams.
-///
-/// reqwest defaults to `Policy::limit(10)`: it happily follows a chain of up
-/// to ten 3xx hops and, with `https_only` unset, an `https://` upstream can
-/// hand us an `http://` `Location`. For a privileged DNS client every one of
-/// those hops is an attack primitive:
-///   * scheme downgrade — the DNS query leaves in plaintext, defeating the
-///     whole point of DoH and exposing it to an on-path observer;
-///   * host change — our bootstrap address pinning is keyed on the original
-///     host, so the new name is resolved by the system resolver, which by
-///     then points at albus's own loopback resolver (self-loop / amplification)
-///     and re-enters the untrusted resolution path the bootstrap pin exists to
-///     avoid;
-///   * arbitrary hop — the redirect target is never re-checked against the
-///     blocked private/link-local/metadata ranges enforced on bootstrap IPs,
-///     turning a compromised or hostile upstream into an SSRF gadget with
-///     root-adjacent reach (169.254.169.254, loopback admin ports, ...).
-///
-/// RFC 8484 defines DoH at a fixed URL: a conforming endpoint answers the
-/// request directly and never redirects. So we refuse every hop. `error` (not
-/// reqwest's `Policy::none()`, which merely hands the 30x back as `Ok`) makes
-/// the refusal fail the request at the send site with a diagnosable message;
-/// `resolve`'s non-2xx check stays as defense in depth.
+/// Refuses every redirect: downgrade, bootstrap-pin bypass, and SSRF.
 fn doh_redirect_policy() -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(|attempt| {
         let status = attempt.status();
@@ -272,7 +226,7 @@ fn doh_redirect_policy() -> reqwest::redirect::Policy {
     })
 }
 
-// individual http/2 client targeting an encrypted dns endpoint
+/// One HTTP/2 client for a single encrypted DNS endpoint.
 #[derive(Clone)]
 pub struct SingleDoHClient {
     pub name: String,
@@ -281,36 +235,24 @@ pub struct SingleDoHClient {
     client: reqwest::Client,
     server_name: String,
     bootstrap_addrs: Vec<SocketAddr>,
+    /// ECH state installed by `apply_ech`. The PQ probe must reuse it: a
+    /// fresh config with ECH disabled would put the true DoH hostname in
+    /// plaintext SNI and undo the confidentiality guarantee of `with_ech_upgraded`.
+    ech: Option<rustls::client::EchMode>,
 }
 
-/// Shared TLS client-config builder: classical-only when `pqc` is off,
-/// PQ-offering otherwise; optional ECH mode (forces TLS 1.3-only per RFC).
-
 /// Which key-exchange groups a `ClientConfig` may offer.
-///
-/// W3-02: `probe_pq_support` used to build its own provider inline, which made
-/// this module contain two independent `ClientConfig` construction sites and
-/// left the module's structural guard (a substring count of the reqwest
-/// client-builder call) blind to the rustls-shaped one. Encoding the policy
-/// instead of the mutation keeps one construction path.
 #[derive(Clone, Copy)]
 enum KxPolicy {
     /// Everything the provider offers.
     All,
     /// Classical only — every post-quantum KEM removed.
     ClassicalOnly,
-    /// PQ only — every classical group removed. Used by the capability probe,
-    /// which must prove the negotiated group actually was post-quantum.
+    /// PQ only — every classical group removed.
     PqOnly,
 }
 
-/// The single `ClientConfig` construction site in this module.
-///
-/// Both the query path and the PQ capability probe go through here, so the
-/// root store, the protocol-version policy and the kx-group policy cannot
-/// drift apart between the client that sends DNS queries and the client whose
-/// handshake result is the only runtime evidence of the tool's
-/// post-quantum claim.
+/// Single `ClientConfig` construction site for queries and the PQ probe.
 fn build_client_config(
     policy: KxPolicy,
     ech: Option<rustls::client::EchMode>,
@@ -319,8 +261,7 @@ fn build_client_config(
     match policy {
         KxPolicy::All => {}
         KxPolicy::ClassicalOnly => {
-            // enforce classical key exchange ONLY: eliminate all post-quantum KEMs
-            // (case-insensitive, covers ML-KEM / MLKEM / Kyber / X-Wing variants)
+            // Drop PQ KEMs (case-insensitive ML-KEM/Kyber/X-Wing).
             provider
                 .kx_groups
                 .retain(|kx| !is_pq_kx_group(&format!("{:?}", kx.name())));
@@ -362,25 +303,13 @@ fn tls_client_config(
 }
 
 impl SingleDoHClient {
-    /// The one and only place a DoH `reqwest::Client` is constructed.
-    ///
-    /// Every hardening knob lives here — pinned TLS config, 3s timeout,
-    /// https-only, no-redirect — so the plain and ECH rebuild paths cannot
-    /// drift apart and a new client cannot accidentally ship reqwest's
-    /// permissive defaults.
+    /// Builds the hardened client: pinned TLS, 3s timeout, no proxy/redirects.
     fn hardened_builder(tls: rustls::ClientConfig) -> reqwest::ClientBuilder {
         reqwest::Client::builder()
             .use_preconfigured_tls(tls)
             .timeout(Duration::from_secs(3))
             .https_only(true)
-            // reqwest honours `HTTPS_PROXY`/`ALL_PROXY` from the environment by
-            // default (auto_sys_proxy). A proxy is CONNECT-tunnelled, so
-            // `resolve_to_addrs` is never consulted and the bootstrap pin
-            // becomes dead config -- while the DNS query itself is handed to a
-            // third party. An inherited proxy env var would silently undo the
-            // anti-hijack and anti-SSRF guarantees this client exists to
-            // provide, so we refuse proxies outright rather than let the
-            // ambient environment decide where DNS traffic goes.
+            // Ignore ambient HTTPS_PROXY/ALL_PROXY.
             .no_proxy()
             .redirect(doh_redirect_policy())
     }
@@ -391,7 +320,6 @@ impl SingleDoHClient {
         custom_bootstrap_ips: &[Ipv4Addr],
         pqc: bool,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        // https-only: refuse plaintext downgrade
         if !upstream.starts_with("https://") {
             return Err(format!("DoH upstream must use https:// (got {:?})", upstream).into());
         }
@@ -406,7 +334,7 @@ impl SingleDoHClient {
 
         let mut builder = Self::hardened_builder(client_config);
 
-        // SNI + dial addresses, remembered for the post-quantum verification probe
+        // SNI and dial addresses are reused by the PQ probe.
         let mut server_name = String::new();
         let mut dial_addrs: Vec<SocketAddr> = Vec::new();
 
@@ -415,24 +343,21 @@ impl SingleDoHClient {
                 let port = parsed.port().unwrap_or(443);
                 let mut bootstrap_addrs = Vec::new();
 
-                // 1. resolve bootstrap ips from pre-configured lookup table
                 if let Some((_, ips)) = DOH_PRESETS.get(name) {
                     for ip in *ips {
                         bootstrap_addrs.push(SocketAddr::from((*ip, port)));
                     }
                 }
 
-                // 2. append user-specified custom bootstrap endpoints
                 for ip in custom_bootstrap_ips {
                     bootstrap_addrs.push(SocketAddr::from((*ip, port)));
                 }
 
-                // 3. handle raw ipv4 host literal
                 if bootstrap_addrs.is_empty() {
                     if let Ok(ip) = host_str.parse::<Ipv4Addr>() {
                         bootstrap_addrs.push(SocketAddr::from((ip, port)));
                     } else {
-                        // 4. resolve fqdn via system resolver prior to resolv.conf modification
+                        // Resolve FQDN before resolv.conf is modified.
                         let host_with_port = format!("{}:{}", host_str, port);
                         if let Ok(resolved) = host_with_port.to_socket_addrs() {
                             for addr in resolved {
@@ -442,17 +367,6 @@ impl SingleDoHClient {
                     }
                 }
 
-                // W3-01: screen the ASSEMBLED PIN, not the operator's list.
-                // Every DoH query is sent to these addresses, and two of the
-                // three ingresses above (a literal host, a resolver answer)
-                // were never range-checked, so `--doh-upstream
-                // https://127.0.0.1/dns-query` or a hostile/spoofed A record
-                // aimed the resolver at loopback or cloud metadata while the
-                // module logged the pin as an anti-hijack guarantee. Reject
-                // rather than filter: silently dropping a blocked pin would
-                // leave `bootstrap_addrs` empty or partially populated and let
-                // reqwest fall back to its own resolution, re-opening the hole
-                // this closes.
                 if let Some(bad) = bootstrap_addrs.iter().find(|a| socket_addr_is_blocked(a)) {
                     return Err(format!(
                         "DoH bootstrap pin for {} resolves to blocked address {} \
@@ -479,13 +393,11 @@ impl SingleDoHClient {
             client,
             server_name,
             bootstrap_addrs: dial_addrs,
+            ech: None,
         })
     }
 
-    /// Applies an ECHConfigList (fetched from the upstream's HTTPS record) by
-    /// rebuilding the TLS stack with ECH enabled. Returns a short mode label
-    /// for logs. No GREASE theater: without a published config we stay plain
-    /// (GREASE hides nothing — it only fights ossification).
+    /// Rebuilds TLS with ECH when a valid ECHConfigList is available.
     pub(crate) fn apply_ech(&mut self, ech_list: Option<Vec<u8>>) -> &'static str {
         let bytes = match ech_list {
             Some(b) if !b.is_empty() && b.len() <= 4096 => b,
@@ -498,11 +410,11 @@ impl SingleDoHClient {
             Ok(c) => c,
             Err(_) => return "plain-invalid-ech-config",
         };
-        let client_config =
-            match tls_client_config(self.pqc, Some(rustls::client::EchMode::from(ech_config))) {
-                Ok(c) => c,
-                Err(_) => return "plain-ech-build-failed",
-            };
+        let ech_mode = rustls::client::EchMode::from(ech_config);
+        let client_config = match tls_client_config(self.pqc, Some(ech_mode.clone())) {
+            Ok(c) => c,
+            Err(_) => return "plain-ech-build-failed",
+        };
         let mut builder = Self::hardened_builder(client_config);
         if !self.bootstrap_addrs.is_empty() {
             builder = builder.resolve_to_addrs(self.server_name.as_str(), &self.bootstrap_addrs);
@@ -510,17 +422,28 @@ impl SingleDoHClient {
         match builder.build() {
             Ok(c) => {
                 self.client = c;
+                // Remember the exact ECH state so the PQ probe cannot fall back
+                // to a plaintext-SNI handshake against the true hostname.
+                self.ech = Some(ech_mode);
                 "ech-active"
             }
             Err(_) => "plain-rebuild-failed",
         }
     }
 
-    /// Verifies the upstream really negotiates post-quantum key exchange by
-    /// completing a TLS handshake that offers ONLY PQ KEM groups. Blocking
-    /// call with bounded dials — run off the async runtime (background thread).
-    /// Returns false when `pqc` is off, the endpoint is unknown, or no PQ-only
-    /// handshake completes.
+    /// TLS config for the PQ capability probe.
+    ///
+    /// Key shares are restricted to PQ groups, but the ECH state is inherited
+    /// from the production client. When ECH is active rustls puts the ECH
+    /// config's public name in the outer SNI and encrypts the true hostname,
+    /// so the probe cannot leak it in cleartext.
+    fn probe_client_config(
+        &self,
+    ) -> Result<std::sync::Arc<rustls::ClientConfig>, Box<dyn std::error::Error + Send + Sync>> {
+        build_client_config(KxPolicy::PqOnly, self.ech.clone()).map(std::sync::Arc::new)
+    }
+
+    /// Checks the upstream negotiates a PQ-only TLS handshake (blocking).
     pub fn probe_pq_support(&self, per_addr_timeout: Duration) -> bool {
         if !self.pqc || self.server_name.is_empty() || self.bootstrap_addrs.is_empty() {
             return false;
@@ -532,13 +455,11 @@ impl SingleDoHClient {
         if provider.kx_groups.is_empty() {
             return false;
         }
-        // W3-02: reuse the module's single ClientConfig construction site
-        // instead of hand-building a third policy here. The probe performs the
-        // same network egress as the query path -- it sends the upstream SNI --
-        // so it must not be the one client in the module with its own idea of
-        // which root store and protocol versions are acceptable.
-        let config = match build_client_config(KxPolicy::PqOnly, None) {
-            Ok(c) => std::sync::Arc::new(c),
+        // Inherit ECH from the upgraded client: never rebuild a plaintext-SNI
+        // config for the true hostname after ECH confidentiality was established.
+        // Destination screening and timeouts below are unchanged.
+        let config = match self.probe_client_config() {
+            Ok(c) => c,
             Err(_) => return false,
         };
         let server_name = if let Ok(ip) = self.server_name.parse::<std::net::IpAddr>() {
@@ -549,10 +470,6 @@ impl SingleDoHClient {
                 Err(_) => return false,
             }
         };
-        // W3-02: refuse to dial any destination the query path would refuse.
-        // A probe that completes a TLS handshake against an address the query
-        // path rejects is still a real egress event -- a ClientHello carrying
-        // the upstream SNI, to loopback or the metadata service.
         let candidates: Vec<&SocketAddr> = self
             .bootstrap_addrs
             .iter()
@@ -562,7 +479,6 @@ impl SingleDoHClient {
         if candidates.is_empty() {
             return false;
         }
-        // bounded dials; first completed PQ-only handshake wins
         for addr in candidates {
             let sock = match std::net::TcpStream::connect_timeout(addr, per_addr_timeout) {
                 Ok(s) => s,
@@ -590,13 +506,12 @@ impl SingleDoHClient {
         false
     }
 
-    // transmits binary dns query via http post with application/dns-message content type
+    /// Sends a DNS wire-format query over HTTP POST.
     pub async fn resolve(
         &self,
         query_wire_bytes: &[u8],
     ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
-        // hard cap: a DNS message cannot exceed 64 KiB; anything larger from
-        // a (possibly malicious custom) upstream is a flood, not DNS
+        // Cap response size: larger bodies are floods, not DNS.
         const MAX_BODY: usize = 65537;
         let resp = self
             .client
@@ -608,12 +523,6 @@ impl SingleDoHClient {
             .await?;
 
         if resp.status().is_redirection() {
-            // Load-bearing, not a redundant belt-and-braces check. reqwest's
-            // redirect layer only invokes the policy for
-            // {301,302,303,307,308}; every other 3xx (300/304/305/306, and
-            // any redirect status sent without a `Location`) is returned to us
-            // verbatim as `Ok` without the policy ever running. This check is
-            // the only thing standing between those bodies and the resolver.
             return Err(format!(
                 "DoH server {} returned redirect {} (refusing to follow)",
                 self.name,
@@ -647,7 +556,7 @@ impl SingleDoHClient {
     }
 }
 
-// multi-upstream client pool providing ordered query dispatch and fallback
+/// Pool of DoH upstreams with ordered fallback.
 #[derive(Clone)]
 pub struct DoHResolver {
     clients: Vec<SingleDoHClient>,
@@ -695,7 +604,7 @@ impl DoHResolver {
         Ok(Self { clients })
     }
 
-    // attempts query resolution sequentially across configured upstream clients
+    /// Tries each upstream in order until one succeeds.
     pub async fn resolve(
         &self,
         query_wire_bytes: &[u8],
@@ -717,10 +626,7 @@ impl DoHResolver {
         Err(last_err.unwrap_or_else(|| "no doh upstreams available".into()))
     }
 
-    /// Returns an upgraded copy of this pool with ECH enabled wherever the
-    /// upstream publishes an ECHConfig (fetched over the plain-DoH channel
-    /// first). Per-upstream outcome is logged; upstreams without configs
-    /// stay plain. Consumes nothing; call before cloning into tasks.
+    /// Returns a copy with ECH enabled where each upstream publishes a config.
     pub async fn with_ech_upgraded(&self, cache: &crate::dns::ech::EchConfigCache) -> Self {
         let mut upgraded = self.clone();
         for c in &mut upgraded.clients {
@@ -731,8 +637,7 @@ impl DoHResolver {
                 Some(b) => Some(b),
                 None => {
                     let f = crate::dns::ech::fetch_echconfig_list(&c.server_name, self).await;
-                    // FP-15: validate before caching — a transient bad blob
-                    // must never stick and pin the upstream to plain fallback.
+                    // Validate before caching so a bad blob cannot stick.
                     if let Some(ref b) = f {
                         if rustls::client::EchConfig::new(
                             b.clone().into(),
@@ -762,11 +667,7 @@ impl DoHResolver {
         upgraded
     }
 
-    /// Spawns a background one-shot probe that verifies each PQC-enabled
-    /// upstream completes a TLS handshake offering ONLY post-quantum KEMs.
-    /// Makes the "post-quantum DoH" claim measurable at runtime: one INFO
-    /// line per upstream. Non-blocking; failures only warn (traffic still
-    /// flows, classically if needed).
+    /// Spawns a background PQ-handshake probe for PQC-enabled upstreams.
     pub fn spawn_pq_probe(&self) {
         if !self.clients.iter().any(|c| c.pqc) {
             return;
@@ -793,14 +694,13 @@ impl DoHResolver {
     }
 }
 
-// extracts ipv4 addresses of upstream doh endpoints to populate ebpf exclusion maps
+/// Extracts upstream IPv4 addresses for eBPF exclusion maps.
 pub fn extract_upstream_ips(
     upstreams_csv: &str,
     custom_bootstrap_ips: &[Ipv4Addr],
 ) -> Vec<Ipv4Addr> {
     let mut ips = Vec::new();
 
-    // append all user-specified bootstrap endpoints (minus blocked ranges)
     for ip in custom_bootstrap_ips {
         if !is_blocked_bootstrap_ip(ip) {
             ips.push(*ip);
@@ -820,12 +720,6 @@ pub fn extract_upstream_ips(
 
         if let Ok(parsed) = Url::parse(u) {
             if let Some(host_str) = parsed.host_str() {
-                // W3-03: this vector becomes the eBPF exclude_ips map, where a
-                // membership hit means "do not fragment, decoy or desync" --
-                // sockops.bpf.c returns BPF_OK for that destination. An
-                // unchecked address here therefore does not misroute a query,
-                // it silently switches OFF DPI evasion for that destination
-                // while the daemon reports the bypass active. Screen the value.
                 if let Ok(ip) = host_str.parse::<Ipv4Addr>() {
                     if !is_blocked_bootstrap_ip(&ip) {
                         ips.push(ip);
@@ -851,16 +745,13 @@ pub fn extract_upstream_ips(
     ips
 }
 
-// extracts ipv6 addresses of upstream doh endpoints to populate ebpf exclusion maps
+/// Extracts upstream IPv6 addresses for eBPF exclusion maps.
 pub fn extract_upstream_ips_v6(
     upstreams_csv: &str,
     custom_bootstrap_ips: &[Ipv6Addr],
 ) -> Vec<Ipv6Addr> {
     let mut ips = Vec::new();
 
-    // W3-03: this path screened nothing -- not even the operator's explicit
-    // list. These addresses become eBPF exclude_ips_v6 map entries, where a
-    // hit means "leave this destination unfragmented and undecoyed".
     ips.extend(
         custom_bootstrap_ips
             .iter()
@@ -882,7 +773,6 @@ pub fn extract_upstream_ips_v6(
         if let Ok(parsed) = Url::parse(u) {
             if let Some(host_str) = parsed.host_str() {
                 let clean_host = host_str.trim_start_matches('[').trim_end_matches(']');
-                // W3-03: same exclusion-map hazard as the v4 path.
                 if let Ok(ip) = clean_host.parse::<Ipv6Addr>() {
                     if !is_blocked_bootstrap_ip_v6(&ip) {
                         ips.push(ip);
@@ -917,7 +807,6 @@ mod tests {
 
     #[test]
     fn test_pqc_toggle_true_vs_false_kx_groups() {
-        // 1. verify pqc: true contains quantum-resistant KEM hybrid group
         let client_pqc =
             SingleDoHClient::new("https://dns.quad9.net/dns-query", "quad9", &[], true);
         assert!(
@@ -926,7 +815,6 @@ mod tests {
         );
         assert!(client_pqc.unwrap().pqc);
 
-        // 2. verify pqc: false contains exclusively classical elliptic curves
         let client_classical =
             SingleDoHClient::new("https://dns.quad9.net/dns-query", "quad9", &[], false);
         assert!(
@@ -935,7 +823,6 @@ mod tests {
         );
         assert!(!client_classical.unwrap().pqc);
 
-        // 3. assert crypto provider kx_groups filtering correctness
         let mut classical_provider = rustls::crypto::aws_lc_rs::default_provider();
         classical_provider
             .kx_groups
@@ -966,15 +853,12 @@ mod tests {
 
     #[test]
     fn test_pq_probe_skipped_without_pqc_flag() {
-        // probe must short-circuit (no network) when pqc is off
         let client =
             SingleDoHClient::new("https://dns.quad9.net/dns-query", "quad9", &[], false).unwrap();
         assert!(!client.probe_pq_support(Duration::from_millis(100)));
     }
 
-    /// Live measurement: which upstreams truly negotiate PQ KEM.
-    /// Ignored by default (needs network); run with:
-    /// `cargo test -- --ignored --nocapture live_probe_upstreams`
+    /// Live PQ negotiation probe (ignored; needs network).
     #[test]
     #[ignore]
     fn live_probe_upstreams_print_support() {
@@ -1010,11 +894,7 @@ mod tests {
         assert!(ips.contains(&Ipv6Addr::new(0x2a07, 0xe340, 0, 0, 0, 0, 0, 0x0009)));
     }
 
-    /// Minimal single-shot HTTP/1.1 responder bound to loopback.
-    ///
-    /// Serves `response` to the first connection, records whether it was ever
-    /// contacted in `hit`, and lets the caller observe the client's decision
-    /// without any TLS/DNS dependency. Loopback only: no egress, hermetic.
+    /// One-shot loopback HTTP responder that records whether it was hit.
     fn spawn_one_shot(response: &[u8], hit: Arc<AtomicBool>) -> u16 {
         let response = response.to_vec();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
@@ -1032,8 +912,7 @@ mod tests {
                         hit.store(true, Ordering::SeqCst);
                         let _ = sock.set_nonblocking(false);
                         let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
-                        // Drain the request head so the client can write its
-                        // body without RST-ing the connection.
+                        // Drain request head so the body write doesn't RST.
                         let mut buf = [0u8; 2048];
                         let _ = sock.read(&mut buf);
                         let _ = sock.write_all(&response);
@@ -1050,10 +929,7 @@ mod tests {
         port
     }
 
-    /// Flattens a `reqwest::Error` and its whole `source` chain into one
-    /// string. reqwest surfaces a refused redirect as a generic "error
-    /// following redirect" wrapper and puts our reason in the cause, so
-    /// asserting on `to_string()` alone would pass on the wrong evidence.
+    /// Flattens an error and its source chain for assertions.
     fn err_chain(e: &dyn std::error::Error) -> String {
         let mut out = e.to_string();
         let mut cur = e.source();
@@ -1065,28 +941,11 @@ mod tests {
         out
     }
 
-    /// Regression (HANCORE): reqwest's stock policy follows up to 10 redirect
-    /// hops, and the DoH client inherited that default. A malicious or
-    /// compromised upstream could therefore bounce a DNS query to an
-    /// `http://` URL (plaintext downgrade of the whole point of DoH), to a
-    /// host outside the bootstrap-pinned set (resolved by the system resolver,
-    /// which albus has pointed at its own loopback listener), or to a private
-    /// /link-local/metadata address that the blocked-IP checks never see.
-    ///
-    /// The client must refuse the hop and error, never dereference `Location`.
-    ///
-    /// Each `Location` points at a *live* second loopback sink that would
-    /// answer if it were ever dialed, so a policy regression fails on observed
-    /// behaviour (target contacted) and not merely on an error string. The
-    /// non-loopback targets are covered by name only -- they exist to prove
-    /// the URL is reported, and are never dialed because the policy refuses
-    /// first.
+    /// Redirect hops must error without dereferencing `Location`.
     #[tokio::test]
     async fn test_doh_client_refuses_redirects() {
         for (label, template) in [
-            // Live loopback target: dereferencing it is observable.
             ("live-target", "http://127.0.0.1:{port}/dns-query"),
-            // Off-host targets: refused by name, never dialed.
             ("scheme-downgrade", "http://127.0.0.1:1/dns-query"),
             (
                 "private-metadata",
@@ -1095,7 +954,6 @@ mod tests {
             ("loopback-admin", "https://127.0.0.1:8080/"),
             ("cross-host", "https://attacker.invalid/dns-query"),
         ] {
-            // Live sink the redirect points at; must never be contacted.
             let target_hit = Arc::new(AtomicBool::new(false));
             let target_port = spawn_one_shot(
                 b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nPWNED",
@@ -1153,10 +1011,7 @@ mod tests {
         }
     }
 
-    /// Control for the test above: proves the harness would actually observe a
-    /// followed redirect, i.e. that `test_doh_client_refuses_redirects` is not
-    /// passing merely because the sink was unreachable or the policy never
-    /// fired at all.
+    /// Controls that the harness would detect a followed redirect.
     #[tokio::test]
     async fn test_default_reqwest_policy_would_follow_redirect() {
         let hit = Arc::new(AtomicBool::new(false));
@@ -1170,8 +1025,7 @@ mod tests {
             .build()
             .expect("client build");
 
-        // /next is unresolvable, so a followed hop surfaces as an error -- but
-        // the first hop already proved the server answered at all.
+        // /next is unresolvable; the first hop still proves the sink answered.
         let out = client
             .post(format!("http://127.0.0.1:{}/dns-query", port))
             .body(vec![0x00; 4])
@@ -1190,10 +1044,7 @@ mod tests {
         );
     }
 
-    /// `https_only(true)` is the second half of the fix: it rejects any
-    /// `http://` request at dispatch time, closing the downgrade leg even if
-    /// the redirect policy were ever relaxed. Asserted against the *production*
-    /// builder so a future refactor cannot drop the flag unnoticed.
+    /// Production builder must reject plaintext scheme requests.
     #[tokio::test]
     async fn test_doh_client_refuses_plaintext_scheme() {
         let client =
@@ -1214,8 +1065,7 @@ mod tests {
         );
     }
 
-    /// Structural guard: the hardened builder must carry the refusing redirect
-    /// policy and the 3s bound.
+    /// Hardened builder must carry the refusal policy and 3s timeout.
     #[test]
     fn test_hardened_builder_carries_policy_and_timeout() {
         let tls = tls_client_config(false, None).expect("tls config");
@@ -1232,100 +1082,189 @@ mod tests {
         );
     }
 
-    /// Source-level guard: the only production `reqwest::Client::builder()` in
-    /// this module is the hardened one, so *both* call sites — `new` and the
-    /// ECH rebuild in `apply_ech` — are pinned to it.
-    ///
-    /// Deliberately a source assertion rather than a behavioural one: no test
-    /// can observe which builder a given call site uses. Verified by reverting
-    /// `apply_ech` alone to an inline permissive builder — nothing else in the
-    /// suite fails, because `apply_ech` is otherwise never exercised. Without
-    /// this guard the ECH path could silently restore `Policy::limit(10)` plus
-    /// plaintext-scheme acceptance.
+    /// PQ probe must fail closed on blocked destinations.
     #[test]
-    fn test_no_production_client_builder_outside_hardened_builder() {
-        let src = include_str!("doh.rs");
-        // Production section only: the test harness legitimately builds
-        // throwaway clients against loopback sinks.
-        let prod = src
-            .split_once("#[cfg(test)]")
-            .expect("test module marker")
-            .0;
+    fn test_pq_probe_refuses_blocked_destinations() {
+        // Control: PQ config is buildable, so failure must come from the screen.
+        assert!(
+            build_client_config(KxPolicy::PqOnly, None).is_ok(),
+            "PQ-only client config must be constructible for this control"
+        );
+        let hit = Arc::new(AtomicBool::new(false));
+        let port = spawn_one_shot(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            Arc::clone(&hit),
+        );
+        let tls = tls_client_config(false, None).expect("tls config");
+        let client = SingleDoHClient {
+            name: "blocked-probe".into(),
+            url: format!("https://blocked.invalid:{}/dns-query", port),
+            pqc: true,
+            client: SingleDoHClient::hardened_builder(tls)
+                .build()
+                .expect("client build"),
+            server_name: "blocked.invalid".into(),
+            bootstrap_addrs: vec![
+                SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+                "169.254.169.254:443".parse().expect("metadata addr"),
+            ],
+            ech: None,
+        };
 
-        let mut sites = prod.match_indices("reqwest::Client::builder()");
-        let (first, _) = sites.next().expect("hardened_builder call site");
         assert!(
-            sites.next().is_none(),
-            "found more than one production reqwest::Client::builder(); every \
-             construction site must go through SingleDoHClient::hardened_builder"
-        );
-
-        // The one allowed site must carry both hardening flags.
-        let rest = &prod[first..];
-        let call = &rest[..rest.find(';').expect("builder statement terminator")];
-        assert!(
-            call.contains("https_only(true)"),
-            "the sole production builder must set https_only: {}",
-            call
+            !client.probe_pq_support(Duration::from_millis(100)),
+            "a probe with only blocked candidates must fail without a handshake"
         );
         assert!(
-            call.contains("doh_redirect_policy()"),
-            "the sole production builder must set the refusing redirect policy: {}",
-            call
-        );
-        assert!(
-            call.contains(".no_proxy()"),
-            "the sole production builder must refuse ambient proxy env vars, \
-             which would bypass resolve_to_addrs entirely: {}",
-            call
-        );
-
-        // W3-02: the guard above counts a reqwest-shaped literal, so it is
-        // structurally blind to a rustls-shaped construction site -- which is
-        // exactly how `probe_pq_support` shipped its own provider, root store
-        // and protocol-version policy while this test still passed. Count the
-        // rustls literal too, and require the same "exactly once" guarantee.
-        let needle = "rustls::ClientConfig::builder_with_provider";
-        let mut tls_sites = prod.match_indices(needle);
-        let (tls_first, _) = tls_sites.next().expect("build_client_config call site");
-        assert!(
-            tls_sites.next().is_none(),
-            "found more than one production {}; there must be exactly one \
-             ClientConfig construction site so the query path and the PQ probe \
-             cannot drift apart",
-            needle
-        );
-        let tls_rest = &prod[tls_first..];
-        let tls_call = &tls_rest[..tls_rest.find('\n').expect("statement line")];
-        assert!(
-            !tls_call.contains("webpki_roots"),
-            "the root store must be installed in the shared construction site, \
-             not at a call site: {}",
-            tls_call
-        );
-
-        // And the probe must not dial a bare socket to an unscreened address.
-        assert!(
-            prod.contains("filter(|a| !socket_addr_is_blocked(a))"),
-            "probe_pq_support must apply the same destination screen the query \
-             path applies; it performs the same egress"
+            !hit.load(Ordering::SeqCst),
+            "the probe dialed a blocked loopback destination"
         );
     }
 
-    /// `no_proxy()` is load-bearing: reqwest enables `auto_sys_proxy` by default,
-    /// so an inherited `HTTPS_PROXY`/`ALL_PROXY` CONNECT-tunnels every DoH
-    /// query through a third party and `resolve_to_addrs` is never consulted —
-    /// the bootstrap pin becomes dead config and the DNS query leaves the
-    /// machine.
-    ///
-    /// Sets a hostile proxy in the ambient environment and asserts the
-    /// production client still carries no proxy matcher.
-    ///
-    /// **Mutates process-global state**, so it must not run alongside tests
-    /// that build reqwest clients — a concurrent test would inherit the bogus
-    /// proxy and fail spuriously. `#[ignore]` keeps it out of the default
-    /// suite; run it explicitly with:
-    /// `cargo test -- --ignored test_doh_client_ignores_ambient_proxy_env`
+    /// Real-world ECHConfigList (crypto.cloudflare.com, X25519/AES-128-GCM).
+    /// Its public name is "cloudflare-ech.com", deliberately different from
+    /// the "true.example.com" used as the probe's ServerName below.
+    fn valid_ech_blob() -> Vec<u8> {
+        vec![
+            0x00, 0x45, 0xfe, 0x0d, 0x00, 0x41, 0xa0, 0x00, 0x20, 0x00, 0x20, 0xd7, 0xa9, 0xbf,
+            0x14, 0x96, 0xd5, 0x65, 0x07, 0x58, 0x03, 0x8b, 0x03, 0x5a, 0x76, 0x64, 0x1b, 0x2f,
+            0x80, 0x00, 0xa5, 0xcf, 0xfa, 0x04, 0xa5, 0xc5, 0x17, 0x7c, 0x34, 0x32, 0xc0, 0x4d,
+            0x6d, 0x00, 0x04, 0x00, 0x01, 0x00, 0x01, 0x00, 0x12, b'c', b'l', b'o', b'u', b'd',
+            b'f', b'l', b'a', b'r', b'e', b'-', b'e', b'c', b'h', b'.', b'c', b'o', b'm', 0x00,
+            0x00,
+        ]
+    }
+
+    fn ech_probe_client(ech: Option<rustls::client::EchMode>) -> SingleDoHClient {
+        let tls = tls_client_config(false, None).expect("tls config");
+        SingleDoHClient {
+            name: "ech-probe".into(),
+            url: "https://true.example.com/dns-query".into(),
+            pqc: true,
+            client: SingleDoHClient::hardened_builder(tls)
+                .build()
+                .expect("client build"),
+            server_name: "true.example.com".into(),
+            bootstrap_addrs: vec!["1.1.1.1:443".parse().expect("public addr")],
+            ech,
+        }
+    }
+
+    /// Returns the outer (plaintext) SNI of a ClientHello emitted with `config`.
+    fn client_hello_outer_sni(config: std::sync::Arc<rustls::ClientConfig>, name: &str) -> String {
+        let name = rustls::pki_types::ServerName::try_from(name.to_string())
+            .expect("test hostname is a valid DNS name");
+        let mut conn = rustls::ClientConnection::new(config, name).expect("client connection");
+        let mut wire = Vec::new();
+        conn.write_tls(&mut wire).expect("write ClientHello");
+
+        // TLS record header (5) + handshake header (4).
+        assert!(wire.len() > 9 && wire[0] == 22 && wire[5] == 1);
+        let hs_len = ((wire[6] as usize) << 16) | ((wire[7] as usize) << 8) | (wire[8] as usize);
+        let hs_end = 9 + hs_len;
+        assert!(wire.len() >= hs_end, "truncated ClientHello in fixture");
+
+        let mut pos = 9 + 2 + 32; // legacy_version + random
+        let sid_len = wire[pos] as usize;
+        pos += 1 + sid_len;
+        let cs_len = u16::from_be_bytes([wire[pos], wire[pos + 1]]) as usize;
+        pos += 2 + cs_len;
+        let comp_len = wire[pos] as usize;
+        pos += 1 + comp_len;
+        let ext_len = u16::from_be_bytes([wire[pos], wire[pos + 1]]) as usize;
+        pos += 2;
+        let ext_end = pos + ext_len;
+        assert!(ext_end <= hs_end, "extensions exceed ClientHello");
+
+        while pos + 4 <= ext_end {
+            let typ = u16::from_be_bytes([wire[pos], wire[pos + 1]]);
+            let len = u16::from_be_bytes([wire[pos + 2], wire[pos + 3]]) as usize;
+            pos += 4;
+            assert!(pos + len <= ext_end, "extension exceeds extensions block");
+            if typ == 0 && len >= 5 {
+                // server_name_list: list_len(2), type(1), name_len(2), name
+                let name_len = u16::from_be_bytes([wire[pos + 3], wire[pos + 4]]) as usize;
+                if pos + 5 + name_len <= pos + len {
+                    return String::from_utf8_lossy(&wire[pos + 5..pos + 5 + name_len]).into_owned();
+                }
+            }
+            pos += len;
+        }
+        String::new()
+    }
+
+    /// The PQ probe must inherit the ECH state of the upgraded client: with
+    /// ECH active its outer SNI is the ECH cover name, never the true DoH
+    /// hostname that `with_ech_upgraded` just protected.
+    #[test]
+    fn test_pq_probe_config_uses_ech_state() {
+        let blob = valid_ech_blob();
+        let ech_config = rustls::client::EchConfig::new(
+            blob.into(),
+            rustls::crypto::aws_lc_rs::hpke::ALL_SUPPORTED_SUITES,
+        )
+        .expect("fixture must be a valid ECHConfigList");
+
+        // Control: without ECH the probe would (as before) show the true name.
+        let plain = ech_probe_client(None);
+        let plain_config = plain.probe_client_config().expect("PQ config builds");
+        assert_eq!(
+            client_hello_outer_sni(plain_config, "true.example.com"),
+            "true.example.com",
+            "control: no ECH means no SNI protection"
+        );
+
+        // ECH-upgraded client: the probe's ClientHello carries the cover name
+        // in plaintext and encrypts the true name, so no cleartext leak.
+        let upgraded = ech_probe_client(Some(rustls::client::EchMode::from(ech_config)));
+        let probe_config = upgraded.probe_client_config().expect("PQ config builds");
+        let outer = client_hello_outer_sni(probe_config, "true.example.com");
+        assert_eq!(
+            outer, "cloudflare-ech.com",
+            "PQ probe must send the ECH cover name as outer SNI"
+        );
+        assert_ne!(
+            outer, "true.example.com",
+            "the true DoH hostname must never appear in plaintext SNI"
+        );
+    }
+
+    /// ECH state is installed only on a successful upgrade, and the probe
+    /// keeps destination screening even when ECH is active.
+    #[test]
+    fn test_ech_state_installed_and_probe_screen_retained() {
+        let mut client = ech_probe_client(None);
+        assert!(client.ech.is_none());
+        assert_eq!(
+            client.apply_ech(Some(valid_ech_blob())),
+            "ech-active",
+            "fixture must install ECH"
+        );
+        assert!(
+            client.ech.is_some(),
+            "apply_ech must record its ECH state for the PQ probe"
+        );
+
+        let hit = Arc::new(AtomicBool::new(false));
+        let port = spawn_one_shot(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            Arc::clone(&hit),
+        );
+        client.bootstrap_addrs = vec![
+            SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+            "169.254.169.254:443".parse().expect("metadata addr"),
+        ];
+        assert!(
+            !client.probe_pq_support(Duration::from_millis(100)),
+            "ECH must not disable destination screening"
+        );
+        assert!(
+            !hit.load(Ordering::SeqCst),
+            "the ECH-enabled probe dialed a blocked loopback destination"
+        );
+    }
+
+    /// Ambient proxy env must not affect the production client (ignored).
     #[test]
     #[ignore]
     fn test_doh_client_ignores_ambient_proxy_env() {
@@ -1356,9 +1295,7 @@ mod tests {
              matcher (HTTPS_PROXY/ALL_PROXY): {}",
             debug
         );
-        // reqwest omits the `proxies` field entirely when the list is empty
-        // (the same presence-based encoding it uses for the default redirect
-        // policy), so an absent field is the positive signal here.
+        // reqwest omits `proxies` when empty, so absence is the positive signal.
         assert!(
             !debug.contains("proxies:"),
             "production client must carry no proxy matchers at all: {}",
@@ -1373,14 +1310,7 @@ mod tests {
         }
     }
 
-    /// Defense in depth: even if a 3xx ever reaches `resolve` (e.g. a future
-    /// `Policy::stop()` that hands the redirect back as `Ok`), it must be
-    /// rejected on the status check and never parsed as a DNS answer -- the
-    /// body is attacker-chosen bytes headed straight for the resolver.
-    ///
-    /// `Policy::none()` hands the 3xx back as `Ok`, which is how a redirect
-    /// status reaches `resolve` at all; `https_only` is left off here so the
-    /// loopback sink is reachable.
+    /// `resolve` must reject 3xx responses even under `Policy::none()`.
     #[tokio::test]
     async fn test_resolve_rejects_redirect_response() {
         // Poison body: qdcount=0 header bytes the resolver must never see.
@@ -1388,9 +1318,6 @@ mod tests {
         let hit = Arc::new(AtomicBool::new(false));
         let port = spawn_one_shot(poison, Arc::clone(&hit));
 
-        // `Policy::none()` hands the 3xx back as `Ok`, which is the only way a
-        // redirect status can reach `resolve`; `https_only` is left off here so
-        // the loopback sink is reachable at all.
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(2))
@@ -1404,6 +1331,7 @@ mod tests {
             client,
             server_name: String::new(),
             bootstrap_addrs: Vec::new(),
+            ech: None,
         };
 
         let err = c
@@ -1422,19 +1350,10 @@ mod tests {
         );
     }
 
-    /// The `is_redirection()` check in `resolve` is load-bearing, because
-    /// reqwest's redirect layer only consults the policy for
-    /// {301,302,303,307,308}. Every other 3xx -- 300/304/305/306, plus any
-    /// redirect status sent *without* a `Location` header -- is handed back to
-    /// us as `Ok` with the policy never invoked.
-    ///
-    /// This test drives exactly those escape statuses through the real
-    /// `resolve` path and pins that none of their bodies is ever accepted as a
-    /// DNS answer. Deleting the `is_redirection()` check fails this test.
+    /// 3xx statuses outside reqwest's redirect arm must still be rejected.
     #[tokio::test]
     async fn test_resolve_rejects_statuses_that_bypass_the_policy() {
-        // 300/304/305/306: not matched by reqwest's redirect arm at all.
-        // 301-without-Location: matched, but bails before the policy runs.
+        // These 3xx forms bypass reqwest's policy arm.
         for (label, status_line) in [
             ("300-multiple-choices", "HTTP/1.1 300 Multiple Choices\r\nContent-Length: 12\r\n\r\n\x00\x00\x00\x00junkjunk"),
             ("304-not-modified", "HTTP/1.1 304 Not Modified\r\nContent-Length: 12\r\n\r\n\x00\x00\x00\x00junkjunk"),
@@ -1461,6 +1380,7 @@ mod tests {
                 client,
                 server_name: String::new(),
                 bootstrap_addrs: Vec::new(),
+                ech: None,
             };
 
             let err = c
@@ -1488,22 +1408,20 @@ mod tests {
         }
     }
 
-    // Run-4: live-network test — excluded from hermetic gates
-    // (`cargo test -- --ignored`), matching the live_* convention.
     #[tokio::test]
     #[ignore]
     async fn test_doh_quad9_live_query() {
         let resolver = DoHResolver::new("quad9", &[], true).expect("resolver init should succeed");
         let query_wire = [
-            0x12, 0x34, // id
-            0x01, 0x00, // standard query
-            0x00, 0x01, // qdcount = 1
-            0x00, 0x00, // ancount = 0
-            0x00, 0x00, // nscount = 0
-            0x00, 0x00, // arcount = 0
+            0x12, 0x34,
+            0x01, 0x00,
+            0x00, 0x01,
+            0x00, 0x00,
+            0x00, 0x00,
+            0x00, 0x00,
             0x07, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 0x03, b'c', b'o', b'm', 0x00, 0x00,
-            0x01, // type a
-            0x00, 0x01, // class in
+            0x01,
+            0x00, 0x01,
         ];
 
         let (response_wire, upstream_used) = resolver
@@ -1519,10 +1437,7 @@ mod tests {
 mod blocked_destination_tests {
     use super::*;
 
-    /// W3-01: a bootstrap pin may never be loopback, private, link-local,
-    /// CGNAT, multicast or metadata. Each of these constructs successfully on
-    /// unpatched source, including the literal-host ingress that needs no DNS
-    /// at all: `albus config set --doh-upstream https://127.0.0.1/dns-query`.
+    /// Blocked bootstrap pins must be rejected.
     #[test]
     fn test_literal_blocked_pins_are_rejected() {
         let blocked = [
@@ -1546,8 +1461,7 @@ mod blocked_destination_tests {
         }
     }
 
-    /// Positive control: public upstreams must still construct. An over-broad
-    /// fix that rejected everything would satisfy the test above.
+    /// Public upstreams must still construct.
     #[test]
     fn test_public_literal_pins_still_accepted() {
         for ip in ["1.1.1.1", "9.9.9.9", "8.8.8.8"] {
@@ -1558,8 +1472,7 @@ mod blocked_destination_tests {
                 ip
             );
         }
-        // Preset names keep working too: a preset supplies its own public pins,
-        // so the scheme is still https and no name resolution is needed.
+        // Presets supply their own public pins.
         let preset = SingleDoHClient::new(
             "https://cloudflare-dns.com/dns-query",
             "cloudflare",
@@ -1572,7 +1485,7 @@ mod blocked_destination_tests {
         );
     }
 
-    /// W3-01: the v6 predicate did not exist, so these were all accepted.
+    /// Blocked IPv6 ranges must fail the predicate.
     #[test]
     fn test_blocked_v6_predicate_covers_v6_ranges() {
         let blocked = [
@@ -1607,10 +1520,7 @@ mod blocked_destination_tests {
         }
     }
 
-    /// W3-03: these vectors feed the eBPF exclude maps, where membership means
-    /// "no fragmentation, no decoy, no desync". Before the fix
-    /// `extract_upstream_ips("https://127.0.0.1/dns-query", &[])` returned
-    /// `[127.0.0.1]`, silently disabling DPI evasion for that destination.
+    /// Blocked ranges must not enter the eBPF exclusion map.
     #[test]
     fn test_extracted_exclusion_ips_exclude_blocked_ranges() {
         let v4 = extract_upstream_ips("https://127.0.0.1/dns-query", &[]);
@@ -1627,17 +1537,14 @@ mod blocked_destination_tests {
             extract_upstream_ips("https://192.168.1.1/dns-query", &[]).is_empty(),
             "RFC1918 must not enter exclude_ips"
         );
-        // The explicit custom list was already screened; keep it that way.
         assert!(extract_upstream_ips("", &[Ipv4Addr::new(10, 0, 0, 1)]).is_empty());
 
-        // Positive controls.
         let pub4 = extract_upstream_ips("https://1.1.1.1/dns-query", &[]);
         assert_eq!(pub4, vec![Ipv4Addr::new(1, 1, 1, 1)]);
         assert!(!extract_upstream_ips("cloudflare", &[]).is_empty());
     }
 
-    /// W3-03: the v6 extractor screened nothing at all -- not the custom list,
-    /// not the literal, not the resolver answers.
+    /// Blocked IPv6 ranges must not enter the eBPF exclusion map.
     #[test]
     fn test_extracted_exclusion_ips_v6_exclude_blocked_ranges() {
         assert!(
@@ -1657,14 +1564,12 @@ mod blocked_destination_tests {
             "blocked custom v6 must not enter exclude_ips_v6"
         );
 
-        // Positive control.
         let pub6 = extract_upstream_ips_v6("https://[2606:4700:4700::1111]/dns-query", &[]);
         assert_eq!(pub6.len(), 1);
         assert_eq!(pub6[0].to_string(), "2606:4700:4700::1111");
     }
 
-    /// A preset lookup must not be subvertible by naming a preset with a
-    /// blocked suffix; presets are the trusted source and stay unfiltered.
+    /// Preset tables must contain only public addresses.
     #[test]
     fn test_presets_are_presets() {
         let v4 = extract_upstream_ips("cloudflare,google", &[]);

@@ -1,109 +1,162 @@
 # albus
 
-DPI bypass and encrypted DNS for Linux: eBPF packet
-desynchronization plus a local validating DoH resolver.
+![albus](preview.png)
 
-Evade — fragment TLS ClientHello across packets (eBPF MSS clamp + jitter, raw-socket
-decoys) so middleboxes can't read SNI. Encrypt — resolve DNS locally over DoH with
-DNSSEC validation, kill-switch, and leak canary. Enforce — fail-closed firewall rules
-and a rootless daemon that refuses to run unprivileged.
+DPI bypass with a local encrypted-DNS resolver for Linux and Windows. One binary,
+one CLI, no tray panel.
 
-## Requirements
+## What it does
 
-Linux 5.10+, cgroup v2, Rust 1.75+. Source builds need clang + kernel headers
-(CI installs them); the release binary runs standalone.
+- Splits and delays TLS ClientHello packets so a middlebox sees a decoy and the
+  real connection survives (eBPF `sock_ops` on Linux, WinDivert on Windows).
+- Runs a DNS resolver on `127.0.0.1:53` and forwards queries over DoH, with
+  DNSSEC validation, ECH support and an optional post-quantum probe.
+- Installs a fail-closed kill-switch: plaintext DNS that bypasses the local
+  resolver is dropped.
+- Exposes status as JSON for bars and panels, plus a log-following `monitor`
+  command on both platforms.
 
-## Quickstart
+## Quick start
+
+### Linux
+
+Requirements: kernel 5.10+, cgroup v2, Rust 1.75+. Building the eBPF program
+needs `clang`, LLVM and kernel headers.
 
 ```bash
-git clone https://github.com/oqullcan/albus.git && cd albus
 cargo build --release
-sudo ./target/release/albus service install    # binary + unit + polkit, starts daemon
-albus status --json                            # active check for bars and panels
+sudo ./target/release/albus service install   # binary, systemd unit, polkit rule; starts the daemon
+albus status
+albus monitor                                  # follow journal events, Ctrl+C to exit
 ```
 
-```bash
-sudo albus run --doh-upstream mullvad-base       # foreground with options
-sudo albus config set --doh-upstream cloudflare  # persist + live-reload daemon
-sudo albus cleanup                               # restore DNS + firewall
-albus monitor                                    # traffic TUI
+The daemon runs as a dedicated `albus` user with the capabilities it needs.
+To run in the foreground instead, stop the service first:
+`sudo albus service stop && sudo albus run`.
+
+### Windows
+
+Requirements: Administrator rights; WinDivert 2.2.2 DLL and driver are embedded
+in the binary, so nothing extra is shipped beside it. Building from source needs
+MinGW (`gcc.exe`) in `PATH` for the crypto dependencies.
+
+1. Copy the binary to `C:\Program Files\albus\albus.exe`.
+2. From an elevated terminal:
+
+```powershell
+albus service install      # registers the LocalSystem service, auto-start, one crash restart
+albus service start
+albus status
+albus monitor              # follows C:\ProgramData\albus\service.log
 ```
 
-## Daemon
+`albus run` needs port 53. If the service is already running, stop it first:
+`albus service stop`. Installing from `%LOCALAPPDATA%\albus` is refused; the
+image path is pinned to Program Files.
 
-Privileged commands (root — install, control, configure, clean up):
+## Commands
 
-- `sudo albus service install` — install binary, systemd unit, polkit rule; creates the `albus` user and starts the daemon
-- `sudo albus service uninstall` — stop, remove unit and rule, revert firewall and DNS (binary is kept by design, with a printed notice)
-- `sudo albus service start` — start the background daemon
-- `sudo albus service stop` — stop the background daemon
-- `sudo albus service restart` — restart (crash-safe: rules re-applied on start)
-- `sudo albus service reload` — SIGHUP, zero-downtime eBPF map reload
-- `sudo albus service status` — systemd unit state
-- `sudo albus service logs` — stream the daemon journal
-- `sudo albus run [--flags]` — run the engine in the foreground with options
-- `sudo albus config set KEY VALUE` — persist a setting and live-reload the daemon
-- `sudo albus cleanup` — restore `/etc/resolv.conf` and purge firewall rules
+| Command | Purpose |
+| --- | --- |
+| `albus run [flags]` | Run the engine in the foreground; flags override the loaded config |
+| `albus config get` | Print the active configuration |
+| `albus config set --flag value` | Persist only the supplied fields, then reload/restart the daemon |
+| `albus status [--json]` | Show status; `--json` is for panels |
+| `albus cleanup` | Restore DNS and firewall state after a crash or manual stop |
+| `albus service install \| start \| stop \| uninstall` | Manage the background service |
+| `albus monitor` | Follow live events: journal on Linux, service log on Windows |
 
-Unprivileged commands (inspect only):
+## Configuration
 
-- `albus status` — kernel capability and privilege summary
-- `albus status --json` — machine-readable status for bars and panels
-- `albus config get` — print the active configuration as JSON
-- `albus monitor` — interactive traffic telemetry TUI
+Precedence, highest first: explicit `--config` file, per-user volatile state,
+the platform default path, then a built-in config. Only fields you pass on the
+command line are changed; absent flags keep the stored value.
 
-Root runs management; the daemon runs as the dedicated `albus` user with six
-ambient capabilities (`NET_ADMIN`, `NET_RAW`, `BPF`, `PERFMON`, `NET_BIND_SERVICE`,
-`DAC_OVERRIDE`). Uninstall keeps `/usr/local/bin/albus` by design (it says so —
-remove it manually if wanted).
+| Platform | Persistent config | Runtime/volatile state |
+| --- | --- | --- |
+| Linux | `/etc/albus/config.json` | `/run/albus/` |
+| Windows | `<system drive>\ProgramData\albus\config.json` | `<system drive>\ProgramData\albus\runtime\` |
 
-## Options
+The Windows paths are derived from the OS installation directory, not from
+environment variables, so an elevated process cannot be redirected by a
+caller-supplied `ProgramData` value.
 
-Evasion:
+**MSS defaults:** when a `config.json` field is missing, the file defaults are
+`350/350`, which keeps GitHub handshakes working on Windows. A process started
+with no config file at all uses the built-in DPI values `88/64`. Set `--mss`
+and `--min-mss` explicitly if you need a specific behaviour.
 
-- `--mss 88` — initial TCP MSS size that fragments the ClientHello
-- `--min-mss 64` — per-connection jitter floor (must stay ≤ mss)
-- `--restore-after-bytes 600` — byte threshold before restoring line-rate MSS (≥ 64)
-- `--restore-mss 0` — MSS restored afterwards (`0` = 1460 auto, else 64–1460)
-- `--ports 443` — target ports for sock_ops interception (up to 64, comma-separated)
-- `--fake-ttl 8` — TTL stamped on injected fake packets
-- `--auto-ttl` — heuristic hop-distance TTL instead of the fallback (conservative constant, not measured probing)
-- `--min-ttl 3`, `--max-ttl 12` — clamps for the auto-TTL heuristic
-- `--fake-sni` — override the rotating high-reputation decoy SNI pool
-- `--fake-bad-checksum` — corrupt TCP checksums with `0xDEAD` to confuse stateful middleboxes
+## Flags
 
-DNS:
+The same flags work with `albus run --flag value` and
+`albus config set --flag value`. Booleans take an explicit `true`/`false`.
 
-- `--doh` — spawn the local DoH proxy listener on 127.0.0.1:53 (on by default)
-- `--doh-upstream quad9` — presets (`quad9`, `cloudflare`, `mullvad-*`) or an `https://` URL (https-only, enforced)
-- `--doh-bootstrap-ips` — static IPv4 endpoints to resolve custom DoH hosts
-- `--dnssec` — validate RRSIG chains locally: Bogus → SERVFAIL (never cached), unsigned → served insecure, unsigned delegations without DS → insecure (never Bogus)
-- `--pqc` — offer hybrid ML-KEM-768 where the upstream negotiates it (transport KEX only, logged per upstream)
-- `--block-ipv6` — filter AAAA queries so IPv6 can't bypass inspection unfragmented
+| Area | Flag | File default | Purpose |
+| --- | --- | --- | --- |
+| Evasion | `--mss` | `350` | Initial TCP MSS |
+| Evasion | `--min-mss` | `350` | MSS jitter floor |
+| Evasion | `--restore-after-bytes` | `600` | Bytes before restoring native MSS |
+| Evasion | `--restore-mss` | `0` | MSS after restoration (`0` = 1460) |
+| Evasion | `--ports` | `443` | Target TCP ports, comma-separated |
+| Evasion | `--fake-ttl` | `8` | TTL of injected decoys |
+| Evasion | `--fake-sni` | rotating pool | Override decoy SNI |
+| Evasion | `--fake-bad-checksum` | `false` | Corrupt decoy checksums |
+| Evasion | `--auto-ttl` | `true` | Hop-distance TTL estimation |
+| Evasion | `--min-ttl` / `--max-ttl` | `3` / `12` | TTL estimator bounds |
+| DNS | `--doh` | `true` | Local DoH listener on `127.0.0.1:53` |
+| DNS | `--doh-upstream` | `quad9` | Preset name or `https://` URL |
+| DNS | `--doh-bootstrap-ips` | none | Comma-separated bootstrap IPv4 addresses |
+| DNS | `--dnssec` | `true` | Validate DNSSEC locally |
+| DNS | `--block-ipv6` | `true` | Filter AAAA queries |
+| DNS | `--pqc` | `true` | Offer post-quantum key exchange |
+| Containment | `--block-quic` | `true` | Drop outbound UDP/443 |
+| Containment | `--block-stun` | `true` | Drop WebRTC STUN |
+| Containment | `--kill-switch` | `true` | Drop non-loopback plaintext DNS |
+| Containment | `--network-lockdown` | `false` | Block web traffic if the engine cannot start |
+| Other | `--ram-only` | `false` | Keep volatile state out of persistent storage |
+| Other | `--cgroup` | `/sys/fs/cgroup` | Linux only, ignored on Windows |
+| Other | `--verbose` | `false` | Debug logging |
 
-Containment:
+## Service behaviour
 
-- `--block-quic` — drop outbound UDP 443 to force TLS/TCP fallback
-- `--block-stun` — drop outbound STUN (UDP 3478, 5349) against WebRTC IP leaks
-- `--kill-switch` — drop all non-loopback plaintext DNS (UDP/TCP 53, TCP 853)
-- `--network-lockdown` — fail-closed: drop outbound TCP 80/443 if eBPF fails (off by default)
-- `--ram-only` — keep runtime state in `/run` tmpfs only
-- `-c`, `--config PATH` — load an explicit config file (must be root-owned, non-symlink when privileged)
-- `--cgroup /sys/fs/cgroup` — cgroup v2 mount point for BPF attachment
-- `--verbose` — debug logging
+- Linux: systemd unit runs as `User=albus`, `Restart=always`, with
+  `ExecStopPost` cleanup and polkit rules for DNS changes and manage-units.
+- Windows: SCM service runs as LocalSystem, starts automatically and is
+  configured for one restart after a crash. Control code 128 (cache flush) is
+  allowed only for SYSTEM and Administrators.
+- Both platforms restore the original DNS configuration before the process
+  exits. If a restore fails, run `albus cleanup` manually.
 
-## Omarchy panel
+## Platform notes
 
-Quattro widget (`BarWidget.qml`, `Panel.qml`): status, resolver profiles, toggles,
-live logs (`1/2` tabs, `Space` start/stop, `C` flush caches, `P` pause).
-`R` (`Apply & Restart`) writes the root-owned `/etc/albus/config.json` behind a
-pkexec prompt and then restarts `albus.service`; it does not merely reload.
+### Windows
 
-```bash
-mkdir -p ~/.config/omarchy/plugins/io.github.oqullcan.albus.dev
-cp manifest.json BarWidget.qml Panel.qml ~/.config/omarchy/plugins/io.github.oqullcan.albus.dev/
-```
+- `C:\ProgramData\albus` is hardened to SYSTEM/Administrators with a protected
+  DACL; the snapshot, config, log and WinDivert runtime files live under it.
+- `service.log` records engine and DNS events; `albus monitor` follows it.
+- Network lockdown installs a verified Windows Firewall rule for TCP 80/443.
+  It needs Windows PowerShell and the `NetSecurity` module.
+- There is no Windows tray panel or `status.json`; use the CLI.
+
+### Linux / Omarchy
+
+Kernel 5.10+ with cgroup v2 is required. The Quickshell panel files
+(`BarWidget.qml`, `Panel.qml`, `manifest.json`) are included for Omarchy.
+
+![Panel logs](assets/panel_logs.png)
+
+![Panel settings](assets/panel_settings.png)
+
+## Troubleshooting
+
+| Symptom | Action |
+| --- | --- |
+| `failed to bind socket to 127.0.0.1:53` | The service is running; use `albus service stop` before `albus run` |
+| DNS stops working after a forced shutdown | `albus cleanup` restores the saved resolver configuration |
+| Need to see what the engine is doing | `albus monitor` |
+| Windows service refuses to install | Move the binary to `C:\Program Files\albus\albus.exe` first |
+| GitHub TLS stalls | Keep MSS at 350 or higher |
 
 ## License
 
-[GPL-3.0](LICENSE)
+GPL-3.0. WinDivert is LGPL-3.0 (`vendor/windivert/LICENSE`). Version 2.3.0.

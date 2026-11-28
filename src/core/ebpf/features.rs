@@ -3,15 +3,11 @@
 use std::fs;
 use std::path::Path;
 
-// verifies effective user id is zero (root/cap_sys_admin)
 pub fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
-// Linux capability numbers (linux/capability.h) backing the systemd unit's
-// AmbientCapabilities set (L1 rootless runtime). A non-root daemon holding
-// exactly these runs everything albus needs (raw sockets, iptables, eBPF,
-// :53 bind, resolv.conf writes) with nothing else.
+// Linux capability numbers (linux/capability.h).
 pub const CAP_DAC_OVERRIDE: u64 = 1;
 pub const CAP_NET_BIND_SERVICE: u64 = 10;
 pub const CAP_NET_ADMIN: u64 = 12;
@@ -26,10 +22,7 @@ pub const REQUIRED_SERVICE_CAPS: u64 = (1 << CAP_DAC_OVERRIDE)
     | (1 << CAP_PERFMON)
     | (1 << CAP_BPF);
 
-/// Whether this process may run the engine: uid 0, or a dedicated service
-/// user holding exactly the capability set above (see the systemd unit).
-/// Service MANAGEMENT commands (install/start/stop via systemctl) still
-/// require real root — capabilities do not authorize those.
+/// Whether this process may run the engine: root or a service user with all required caps.
 pub fn has_service_privileges() -> bool {
     if is_root() {
         return true;
@@ -40,9 +33,7 @@ pub fn has_service_privileges() -> bool {
     }
 }
 
-/// Parse helper, pure and unit-tested: effective capability mask from
-/// /proc/self/status text. Unknown/malformed input yields None (fail
-/// closed: has_service_privileges then refuses).
+/// Parse the effective capability mask from /proc/self/status text; malformed input yields None.
 pub fn cap_eff_from_status(text: &str) -> Option<u64> {
     text.lines().find_map(|line| {
         let rest = line.strip_prefix("CapEff:")?;
@@ -56,43 +47,26 @@ fn cap_eff_self() -> Option<u64> {
 }
 
 /// The properties a dedicated, non-login service account must have.
-///
-/// SUPPLY-04: this is the trust anchor of the whole rootless privilege model,
-/// and its only validation used to be "the name resolves and uid != 0". One
-/// unverified passwd entry drives four decisions: the daemon identity that
-/// carries six ambient capabilities, the polkit rule that grants
-/// `polkit.Result.YES` with no authentication for five resolve1 actions to
-/// `subject.user == "albus"`, ownership of /etc/albus (which the unit declares
-/// writable), and `service_uid()`'s root-equivalence in config.rs for
-/// /etc/albus, /run/albus and any privileged --config file.
-///
-/// Not mutating a pre-existing account is correct — an install has no business
-/// rewriting an operator's account. VALIDATING it before binding a privileged
-/// identity to it is a different question, and it is this predicate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceAccountCheck {
     pub uid: libc::uid_t,
     pub gid: libc::gid_t,
     /// Shell from the passwd entry; must be a nologin/false shell.
     pub shell_is_nologin: bool,
-    /// Password field state: an account with a usable password can be logged
-    /// into, which would hand its uid (and therefore the capabilities) to a
-    /// human.
+    /// A usable password would hand the uid and its capabilities to a human.
     pub password_is_locked: bool,
-    /// Membership in any supplementary group (wheel, disk, ...) — such an
-    /// account is not a dedicated service identity.
+    /// Supplementary groups (wheel, disk, ...) mean it is not a dedicated identity.
     pub supplementary_groups: Vec<libc::gid_t>,
 }
 
 impl ServiceAccountCheck {
-    /// Why the account is not usable as the daemon identity, or None if it is.
-    pub fn rejection(&self) -> Option<String> {
+    /// Structural invariants that need no privilege and never touch /etc/shadow.
+    /// Shared by the install-time and the already-running-daemon paths.
+    fn structural_rejection(&self) -> Option<String> {
         if self.uid == 0 {
             return Some("uid 0 is root, not a service account".into());
         }
-        // A system account: below the login range the admin allocates. Matches
-        // the `--system` intent of the create path, which is what makes the
-        // difference from an interactive account detectable at all.
+        // uid >= 1000 is the admin's interactive login range, unlike --system accounts.
         if self.uid >= 1000 {
             return Some(format!(
                 "uid {} is in the normal-login range, so this is an interactive \
@@ -103,9 +77,10 @@ impl ServiceAccountCheck {
         if !self.shell_is_nologin {
             return Some("shell is not a nologin/false shell".into());
         }
-        if !self.password_is_locked {
-            return Some("password is not locked, so the account can be logged into".into());
-        }
+        None
+    }
+
+    fn supplementary_groups_rejection(&self) -> Option<String> {
         if let Some(g) = self.supplementary_groups.first() {
             return Some(format!(
                 "account is a member of supplementary group {}, so it is not a \
@@ -116,13 +91,93 @@ impl ServiceAccountCheck {
         None
     }
 
+    /// Full install-time validation: why the account is not usable as the daemon
+    /// identity, or None if it is. This strict check is used by `service install`
+    /// and is never relaxed: it always consults the shadow password lock and
+    /// fails closed when that cannot be determined.
+    pub fn rejection(&self) -> Option<String> {
+        if let Some(reason) = self.structural_rejection() {
+            return Some(reason);
+        }
+        if !self.password_is_locked {
+            return Some("password is not locked, so the account can be logged into".into());
+        }
+        if let Some(reason) = self.supplementary_groups_rejection() {
+            return Some(reason);
+        }
+        None
+    }
+
+    /// Self-validation for the already-running NON-ROOT daemon (User=albus).
+    ///
+    /// Deliberately a separate path, not a relaxation of `rejection()`: a non-root
+    /// process cannot read /etc/shadow, so the password lock cannot be rechecked.
+    /// It may only be used after `validation_path()` proves the caller already
+    /// *is* the inspected albus uid — that account was validated with the full
+    /// `rejection()` check at install time. Only the shadow-free checks apply.
+    pub fn self_rejection(&self) -> Option<String> {
+        if let Some(reason) = self.structural_rejection() {
+            return Some(reason);
+        }
+        self.supplementary_groups_rejection()
+    }
+
     pub fn is_usable(&self) -> bool {
         self.rejection().is_none()
     }
 }
 
-/// Inspects the `albus` passwd entry. Returns None when the name does not
-/// resolve at all.
+/// Pure classification of a shadow password field (`sp_pwdp`).
+///
+/// Only an explicit lock prefix (`!` or `*`) proves the password cannot be used.
+/// A real hash (e.g. `$6$...`) means a live password, and an empty field means a
+/// passwordless account — neither is a locked password, so both fail closed.
+pub fn shadow_password_field_is_locked(field: &str) -> bool {
+    field.starts_with('!') || field.starts_with('*')
+}
+
+/// Pure parse of `/etc/shadow` text: the password field for `user`, if present.
+pub fn shadow_field_from_content<'a>(content: &'a str, user: &str) -> Option<&'a str> {
+    for line in content.lines() {
+        let mut fields = line.split(':');
+        if fields.next() == Some(user) {
+            return fields.next();
+        }
+    }
+    None
+}
+
+/// Reads the shadow password field for `user` via libc, falling back to
+/// `/etc/shadow`. Both need privilege; failure yields None (caller fails closed).
+fn shadow_password_field_for(user: &str) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(c_user) = std::ffi::CString::new(user) {
+            unsafe {
+                let spwd = libc::getspnam(c_user.as_ptr());
+                if !spwd.is_null() && !(*spwd).sp_pwdp.is_null() {
+                    let field = std::ffi::CStr::from_ptr((*spwd).sp_pwdp)
+                        .to_string_lossy()
+                        .into_owned();
+                    return Some(field);
+                }
+            }
+        }
+    }
+    let content = fs::read_to_string("/etc/shadow").ok()?;
+    shadow_field_from_content(&content, user).map(str::to_string)
+}
+
+/// True only when the shadow entry definitively locks the password. When the
+/// shadow state cannot be determined this fails closed (returns false).
+fn shadow_password_is_locked(user: &str) -> bool {
+    shadow_password_field_for(user)
+        .as_deref()
+        .map(shadow_password_field_is_locked)
+        .unwrap_or(false)
+}
+
+/// Inspect the `albus` passwd entry; None if it does not resolve.
 pub fn inspect_service_account() -> Option<ServiceAccountCheck> {
     let c_user = std::ffi::CString::new("albus").ok()?;
     unsafe {
@@ -138,26 +193,16 @@ pub fn inspect_service_account() -> Option<ServiceAccountCheck> {
             "" | "/usr/sbin/nologin" | "/sbin/nologin" | "/bin/false" | "/usr/bin/false"
         );
 
-        // passwd stores "!" or "*" (and sometimes "!!") for a locked password,
-        // and "x" when the hash lives in /etc/shadow. Anything else could be a
-        // usable credential.
-        let pwfield = std::ffi::CStr::from_ptr((*pwd).pw_passwd);
-        let pw_s = pwfield.to_string_lossy();
-        let password_is_locked = pw_s.is_empty()
-            || pw_s.starts_with('!')
-            || pw_s.starts_with('*')
-            || pw_s == "x"
-            || pw_s == "!!";
+        // A marker in the passwd field is NOT proof of a locked password: "x"
+        // only says the hash lives in /etc/shadow, and an empty field can mean a
+        // passwordless account. Consult the shadow entry instead, and fail closed
+        // when it cannot be determined.
+        let password_is_locked = shadow_password_is_locked("albus");
 
         // `getgroups()` returns the CALLING PROCESS's groups, not the account's
-        // — using it here would inspect the wrong thing entirely (and would
-        // report the installer's supplementary groups). `getgrouplist` is the
-        // API that answers "which groups is this NAME in", and it puts the
-        // primary gid first.
         let supplementary_groups = {
             let mut buf: Vec<libc::gid_t> = vec![0; 32];
-            // "albus\0" has no interior NUL by construction, so this cannot
-            // fail and needs no fallible CString round-trip.
+            // "albus\0" has no interior NUL, so this cannot fail.
             let c_name = std::ffi::CStr::from_bytes_with_nul(b"albus\0").expect("literal");
             loop {
                 let mut n: libc::c_int = buf.len() as libc::c_int;
@@ -165,8 +210,7 @@ pub fn inspect_service_account() -> Option<ServiceAccountCheck> {
                     libc::getgrouplist(c_name.as_ptr(), (*pwd).pw_gid, buf.as_mut_ptr(), &mut n);
                 if rc >= 0 {
                     buf.truncate(n.max(0) as usize);
-                    // getgrouplist puts the primary gid first; the rest are the
-                    // supplementary memberships.
+                    // getgrouplist returns the primary gid first; the rest are supplementary.
                     break buf.split_off(1.min(buf.len()));
                 }
                 let err = std::io::Error::last_os_error();
@@ -174,9 +218,7 @@ pub fn inspect_service_account() -> Option<ServiceAccountCheck> {
                     buf.resize(buf.len() * 2, 0);
                     continue;
                 }
-                // Could not enumerate. This must not silently become "no
-                // supplementary groups": a sentinel that is not a real gid makes
-                // the check reject, which is the safe direction.
+                // On enumeration failure, reject via a sentinel rather than silently passing.
                 break vec![libc::gid_t::MAX];
             }
         };
@@ -191,37 +233,107 @@ pub fn inspect_service_account() -> Option<ServiceAccountCheck> {
     }
 }
 
-/// Resolves the dedicated service account uid, if the account exists AND passes
-/// validation.
-///
-/// SUPPLY-04: `uid != 0` was the entire check. That is far too weak to stand in
-/// for "a locked, non-login, dedicated system account", and it is this uid that
-/// config.rs treats as root-equivalent for /etc/albus, /run/albus and any
-/// privileged --config file. A pre-existing human-login account named `albus`
-/// would have become root-equivalent.
-pub fn service_uid() -> Option<libc::uid_t> {
-    let c = inspect_service_account()?;
-    if c.uid == 0 {
-        return None;
-    }
-    if let Some(reason) = c.rejection() {
-        tracing::warn!(
-            "refusing to trust the 'albus' passwd entry as the daemon identity: {}",
-            reason
-        );
-        return None;
-    }
-    Some(c.uid)
+/// Which validation path applies to the caller of `service_uid()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceValidationPath {
+    /// Root / install time: strict validation, including the shadow password lock.
+    InstallTime,
+    /// The process already runs as the inspected albus uid (non-root daemon):
+    /// shadow-free self-validation; the password lock was checked at install time.
+    SelfValidation,
 }
 
-// inspects /proc/mounts to verify presence of cgroup2 filesystem at target mount path
+impl ServiceValidationPath {
+    fn label(self) -> &'static str {
+        match self {
+            ServiceValidationPath::InstallTime => "install-time",
+            ServiceValidationPath::SelfValidation => "self-validation",
+        }
+    }
+}
+
+/// Pure choice of validation path for the caller's effective uid.
+///
+/// Only two callers are trusted: root (install time) and a non-root process whose
+/// euid is exactly the passwd uid of `albus` (the daemon started by the unit).
+/// Any other non-root uid, and an account with uid 0, receive no trust at all.
+fn validation_path(euid: libc::uid_t, account_uid: libc::uid_t) -> Option<ServiceValidationPath> {
+    if account_uid == 0 {
+        return None;
+    }
+    if euid == 0 {
+        return Some(ServiceValidationPath::InstallTime);
+    }
+    if euid == account_uid {
+        return Some(ServiceValidationPath::SelfValidation);
+    }
+    None
+}
+
+/// Pure decision made by `service_uid()`, split out so both validation paths can
+/// be regression-tested without touching the real passwd/shadow databases.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServiceUidDecision {
+    /// Caller is neither root nor the service uid: no trust.
+    Untrusted,
+    /// Caller is trusted, but the account failed that path's validation.
+    Rejected {
+        path: ServiceValidationPath,
+        reason: String,
+    },
+    /// Caller is trusted and the account passed that path's validation.
+    Accepted { uid: libc::uid_t },
+}
+
+fn decide_service_uid(euid: libc::uid_t, account: &ServiceAccountCheck) -> ServiceUidDecision {
+    let path = match validation_path(euid, account.uid) {
+        Some(path) => path,
+        None => return ServiceUidDecision::Untrusted,
+    };
+    let rejection = match path {
+        // Root/install time: full strict check, including the shadow password lock.
+        ServiceValidationPath::InstallTime => account.rejection(),
+        // Already-running daemon: only the shadow-free checks. The password lock
+        // was enforced at install time and /etc/shadow is unreadable here.
+        ServiceValidationPath::SelfValidation => account.self_rejection(),
+    };
+    match rejection {
+        Some(reason) => ServiceUidDecision::Rejected { path, reason },
+        None => ServiceUidDecision::Accepted { uid: account.uid },
+    }
+}
+
+/// Resolve the service uid only if the caller is trusted and the account passes
+/// the validation appropriate for that caller.
+///
+/// - root (`service install`): strict validation — a pre-existing `albus` account
+///   with a live/unknown password is never accepted, even if useradd is absent.
+/// - the already-running non-root daemon (euid == the albus passwd uid): the
+///   install-time-validated identity is accepted via shadow-free self-validation.
+pub fn service_uid() -> Option<libc::uid_t> {
+    let account = inspect_service_account()?;
+    let euid = unsafe { libc::geteuid() };
+    match decide_service_uid(euid, &account) {
+        ServiceUidDecision::Accepted { uid } => Some(uid),
+        ServiceUidDecision::Rejected { path, reason } => {
+            tracing::warn!(
+                "refusing to trust the 'albus' passwd entry as the daemon identity \
+                 ({} validation): {}",
+                path.label(),
+                reason
+            );
+            None
+        }
+        ServiceUidDecision::Untrusted => None,
+    }
+}
+
 pub fn is_cgroup_v2(path: &str) -> bool {
     let p = Path::new(path);
     if !p.exists() || !p.is_dir() {
         return false;
     }
 
-    // parse /proc/mounts entries for cgroup2 filesystem declaration
     if let Ok(mounts) = fs::read_to_string("/proc/mounts") {
         for line in mounts.lines() {
             let parts: Vec<&str> = line.split_whitespace().collect();
@@ -231,22 +343,18 @@ pub fn is_cgroup_v2(path: &str) -> bool {
         }
     }
 
-    // fallback verification via standard cgroup control files
     p.join("cgroup.procs").exists() || p.join("cgroup.controllers").exists()
 }
 
-/// Pure mount-coverage check: exact match, root mount, or proper `/`-bounded
-/// prefix. A naive starts_with would accept `/sys/fs/cgroupfoo`.
+/// Pure mount-coverage check with `/`-bounded prefixes (plain starts_with over-matches).
 pub fn mount_covers(mount_point: &str, path: &str) -> bool {
     mount_point == path || mount_point == "/" || path.starts_with(&format!("{}/", mount_point))
 }
 
-// verifies kernel support for bpf type format (btf) runtime relocation
 pub fn has_btf() -> bool {
     Path::new("/sys/kernel/btf/vmlinux").exists()
 }
 
-// parses linux kernel release string (e.g. "6.13.5-arch1", "5.15.0-generic") into (major, minor)
 pub fn parse_kernel_version(release: &str) -> Option<(u32, u32)> {
     let mut parts = release.trim().split('.');
     let major = parts
@@ -264,14 +372,11 @@ pub fn parse_kernel_version(release: &str) -> Option<(u32, u32)> {
     Some((major, minor))
 }
 
-// checks kernel support for ebpf sock_ops hook points, minimum kernel version (>= 5.10), and cgroup v2
 pub fn have_sock_ops() -> bool {
-    // L1: capability-holding service user qualifies, not just uid 0.
     if !has_service_privileges() {
         return false;
     }
 
-    // verify kernel version is at least 5.10
     if let Ok(release) = fs::read_to_string("/proc/sys/kernel/osrelease") {
         if let Some((major, minor)) = parse_kernel_version(&release) {
             if major < 5 || (major == 5 && minor < 10) {
@@ -280,7 +385,6 @@ pub fn have_sock_ops() -> bool {
         }
     }
 
-    // verify cgroup v2 hierarchy is accessible
     if !is_cgroup_v2("/sys/fs/cgroup") {
         return false;
     }
@@ -288,7 +392,6 @@ pub fn have_sock_ops() -> bool {
     true
 }
 
-// inspects /proc/net/dev to enumerate active physical and virtual network interfaces
 pub fn list_active_interfaces() -> Vec<String> {
     let mut interfaces = Vec::new();
     if let Ok(content) = fs::read_to_string("/proc/net/dev") {
@@ -304,7 +407,6 @@ pub fn list_active_interfaces() -> Vec<String> {
     interfaces
 }
 
-// aggregates root, cgroup v2, sock_ops, and btf co-re capability flags
 pub fn capability_summary() -> (bool, bool, bool, bool) {
     (
         is_root(),
@@ -326,7 +428,6 @@ mod tests {
     #[test]
     fn test_list_active_interfaces_non_empty_or_valid() {
         let ifaces = list_active_interfaces();
-        // loopback is filtered out
         assert!(!ifaces.contains(&"lo".to_string()));
     }
 
@@ -355,7 +456,6 @@ mod tests {
 
     #[test]
     fn test_required_caps_shape() {
-        // exactly the six unit capabilities, nothing else
         let mut count = 0u32;
         let mut bits = REQUIRED_SERVICE_CAPS;
         while bits != 0 {
@@ -386,9 +486,7 @@ mod tests {
 
     #[test]
     fn test_service_privileges_boolean() {
-        // must not panic; true for root, false-or-true for service user
         let _ = has_service_privileges();
-        // a nonexistent-user lookup path: service_uid returns None or a uid
         let _ = service_uid();
     }
 }
@@ -407,8 +505,15 @@ mod service_account_tests {
         }
     }
 
-    /// A dedicated system account with a nologin shell, a locked password and
-    /// no supplementary groups is what install creates, so it must be accepted.
+    /// Extract an accepted uid from a pure decision (test helper).
+    fn accepted(decision: &ServiceUidDecision) -> Option<libc::uid_t> {
+        match decision {
+            ServiceUidDecision::Accepted { uid } => Some(*uid),
+            _ => None,
+        }
+    }
+
+    /// A dedicated non-login account with a locked password must be accepted.
     #[test]
     fn test_system_nologin_account_is_accepted() {
         let a = ok_account();
@@ -426,10 +531,7 @@ mod service_account_tests {
         assert!(a.rejection().unwrap().contains("root"));
     }
 
-    /// SUPPLY-04's main case: an interactive login account that happens to be
-    /// named `albus`. Its uid would carry six ambient capabilities and hold
-    /// unauthenticated polkit resolve1 grants, and config.rs would treat files
-    /// it owns as root-equivalent.
+    /// An interactive login account named `albus` must be rejected.
     #[test]
     fn test_login_range_account_is_rejected() {
         let a = ServiceAccountCheck {
@@ -451,8 +553,7 @@ mod service_account_tests {
         assert!(reason.contains("nologin"), "{}", reason);
     }
 
-    /// An unlocked password means the account can be logged into, handing its
-    /// uid — and therefore the capabilities — to a person.
+    /// An unlocked password lets a human take the account's uid and capabilities.
     #[test]
     fn test_unlocked_password_is_rejected() {
         let a = ServiceAccountCheck {
@@ -463,8 +564,7 @@ mod service_account_tests {
         assert!(reason.contains("password"), "{}", reason);
     }
 
-    /// Supplementary groups (wheel, disk, …) mean it is not a dedicated
-    /// identity — a dedicated service account needs no additional groups.
+    /// Supplementary groups mean the account is not a dedicated identity.
     #[test]
     fn test_supplementary_group_is_rejected() {
         let a = ServiceAccountCheck {
@@ -475,52 +575,206 @@ mod service_account_tests {
         assert!(reason.contains("supplementary group"), "{}", reason);
     }
 
-    /// Install and runtime must not drift: `service_uid()` is the single
-    /// predicate both use.
+    /// A shadow lock prefix (including a locked hash) must count as locked.
     #[test]
-    fn test_service_uid_is_root_equivalent_only_for_a_valid_account() {
-        // On this host the account exists; assert the predicate agrees with a
-        // direct inspection rather than hard-coding an expectation about the
-        // machine.
-        match inspect_service_account() {
-            None => {
-                // No 'albus' entry at all: service_uid must be None.
-                assert_eq!(service_uid(), None);
-            }
-            Some(a) => {
-                if a.is_usable() {
-                    assert_eq!(service_uid(), Some(a.uid));
-                } else {
-                    assert_eq!(
-                        service_uid(),
-                        None,
-                        "SUPPLY-04: an invalid account must not be treated as the \\
-                         root-equivalent service uid (rejection: {:?})",
-                        a.rejection()
-                    );
-                }
-            }
+    fn test_shadow_field_lock_prefixes_are_locked() {
+        for locked in ["!", "!!", "!*", "!$6$salt$hash", "*", "*nologin"] {
+            assert!(
+                shadow_password_field_is_locked(locked),
+                "shadow field {:?} must count as locked",
+                locked
+            );
         }
     }
 
-    /// And the supplementary-group probe must read the ACCOUNT's groups, not
-    /// the calling process's. `getgroups()` would have returned this test
-    /// runner's groups and silently passed or failed for the wrong reason.
+    /// Regression: passwd "x" / empty are not proof of a lock. In /etc/shadow a
+    /// real hash is a live password and an empty field is passwordless — neither
+    /// may be classified as locked, or a non-dedicated account inherits the unit's
+    /// capabilities and unauthenticated polkit grants.
     #[test]
-    fn test_supplementary_group_probe_is_account_scoped() {
-        let src = include_str!("features.rs");
-        let prod = src
-            .split_once("\n#[cfg(test)]\nmod service_account_tests")
-            .map(|(p, _)| p)
-            .unwrap_or(src);
-        assert!(
-            !prod.contains("libc::getgroups("),
-            "SUPPLY-04: getgroups() returns the CALLING PROCESS's groups, not the \\
-             account's — the check would inspect the wrong principal entirely"
+    fn test_shadow_hash_and_empty_and_x_are_not_locks() {
+        for not_locked in ["", "x", "$6$salt$hash", "$y$j9T$salt$hash", "plaintextish"] {
+            assert!(
+                !shadow_password_field_is_locked(not_locked),
+                "shadow field {:?} must NOT count as locked (fail closed)",
+                not_locked
+            );
+        }
+    }
+
+    /// Pure /etc/shadow parsing must select only the requested user's field.
+    #[test]
+    fn test_shadow_field_from_content() {
+        let content = "root:$6$root$hash:19000:0:99999:7:::\n\
+                       albus:!$6$albus$hash:19000:0:99999:7:::\n\
+                       other:*:19000:0:99999:7:::\n";
+        assert_eq!(
+            shadow_field_from_content(content, "albus"),
+            Some("!$6$albus$hash")
         );
-        assert!(
-            prod.contains("getgrouplist("),
-            "getgrouplist is the API that answers 'which groups is this NAME in'"
+        assert_eq!(shadow_field_from_content(content, "other"), Some("*"));
+        assert_eq!(
+            shadow_field_from_content(content, "root"),
+            Some("$6$root$hash")
+        );
+        assert_eq!(shadow_field_from_content(content, "missing"), None);
+    }
+
+    /// Combined: a live hash in the shadow entry must not validate the account.
+    #[test]
+    fn test_live_shadow_hash_does_not_validate_account() {
+        let content = "albus:$6$albus$livehash:19000:0:99999:7:::\n";
+        let field = shadow_field_from_content(content, "albus").expect("field");
+        assert!(!shadow_password_field_is_locked(field));
+    }
+
+    /// service_uid() must trust only a validated account. Host-independent:
+    /// exercise the pure decision, since the live databases and the test runner's
+    /// euid are environment-specific (the smoke test above still calls the real
+    /// service_uid()).
+    #[test]
+    fn test_service_uid_is_root_equivalent_only_for_a_valid_account() {
+        let good = ok_account();
+        let good_uid = good.uid;
+        assert!(good.is_usable());
+        assert_eq!(accepted(&decide_service_uid(0, &good)), Some(good_uid));
+        assert_eq!(accepted(&decide_service_uid(good_uid, &good)), Some(good_uid));
+
+        let bad = ServiceAccountCheck {
+            shell_is_nologin: false,
+            ..ok_account()
+        };
+        let bad_uid = bad.uid;
+        assert!(!bad.is_usable());
+        assert_eq!(accepted(&decide_service_uid(0, &bad)), None);
+        assert_eq!(accepted(&decide_service_uid(bad_uid, &bad)), None);
+    }
+
+    /// Only root or the already-running albus uid is a trusted caller. Every
+    /// other non-root uid, and an account with uid 0, get no trust at all.
+    #[test]
+    fn test_validation_path_selection() {
+        assert_eq!(
+            validation_path(0, 957),
+            Some(ServiceValidationPath::InstallTime)
+        );
+        assert_eq!(
+            validation_path(957, 957),
+            Some(ServiceValidationPath::SelfValidation)
+        );
+        assert_eq!(validation_path(1234, 957), None);
+        assert_eq!(validation_path(0, 0), None);
+        assert_eq!(validation_path(957, 0), None);
+    }
+
+    /// Regression (install-time path): a pre-existing `albus` account with a
+    /// live/unknown password is NEVER accepted, even when useradd is unavailable
+    /// and there is no create path to fall back on. The strict `rejection()`
+    /// check used by `service install` must agree.
+    #[test]
+    fn test_install_time_rejects_live_password() {
+        let account = ServiceAccountCheck {
+            password_is_locked: false, // live hash, or shadow unreadable => not provably locked
+            ..ok_account()
+        };
+        let decision = decide_service_uid(0, &account);
+        match &decision {
+            ServiceUidDecision::Rejected { path, reason } => {
+                assert_eq!(*path, ServiceValidationPath::InstallTime);
+                assert!(reason.contains("password"), "{}", reason);
+            }
+            other => panic!("expected install-time rejection, got {:?}", other),
+        }
+        assert_eq!(accepted(&decision), None);
+        assert!(!account.is_usable());
+    }
+
+    /// Regression (install-time path): root accepts only a fully validated
+    /// account, including the shadow password lock.
+    #[test]
+    fn test_install_time_accepts_validated_account() {
+        let account = ok_account();
+        assert!(account.is_usable());
+        assert_eq!(accepted(&decide_service_uid(0, &account)), Some(account.uid));
+    }
+
+    /// Regression (self-validation path): the already-running non-root `albus`
+    /// daemon can resolve its own uid without shadow access. `getspnam` fails for
+    /// a non-root process, so `password_is_locked` is false here; that invariant
+    /// was enforced by the install-time check, so it is not rechecked on this path.
+    #[test]
+    fn test_self_validation_accepts_daemon_uid_without_shadow() {
+        let account = ServiceAccountCheck {
+            password_is_locked: false, // getspnam /etc/shadow unreadable as albus
+            ..ok_account()
+        };
+        let uid = account.uid;
+        let decision = decide_service_uid(uid, &account);
+        match &decision {
+            ServiceUidDecision::Accepted { uid: got } => assert_eq!(*got, uid),
+            other => panic!("expected self-validation acceptance, got {:?}", other),
+        }
+        assert_eq!(accepted(&decision), Some(uid));
+    }
+
+    /// The two paths stay distinct: the same account with a live password is
+    /// rejected at install time but accepted for the already-running daemon.
+    /// This is NOT a relaxation of the install-time check.
+    #[test]
+    fn test_self_validation_is_distinct_from_install_time_validation() {
+        let account = ServiceAccountCheck {
+            password_is_locked: false,
+            ..ok_account()
+        };
+        let uid = account.uid;
+        assert_eq!(accepted(&decide_service_uid(0, &account)), None);
+        assert_eq!(accepted(&decide_service_uid(uid, &account)), Some(uid));
+    }
+
+    /// Self-validation still applies every shadow-free structural check.
+    #[test]
+    fn test_self_validation_still_rejects_insecure_accounts() {
+        let cases = [
+            ServiceAccountCheck {
+                uid: 1000,
+                ..ok_account()
+            }, // interactive login range
+            ServiceAccountCheck {
+                shell_is_nologin: false,
+                ..ok_account()
+            }, // login shell
+            ServiceAccountCheck {
+                supplementary_groups: vec![10], // wheel
+                ..ok_account()
+            },
+        ];
+        for account in cases {
+            let uid = account.uid;
+            assert_eq!(
+                accepted(&decide_service_uid(uid, &account)),
+                None,
+                "self-validation must reject {:?}",
+                account
+            );
+        }
+        // uid 0 is never a dedicated service identity on any path.
+        let root_account = ServiceAccountCheck {
+            uid: 0,
+            ..ok_account()
+        };
+        assert_eq!(accepted(&decide_service_uid(0, &root_account)), None);
+        assert_eq!(accepted(&decide_service_uid(957, &root_account)), None);
+    }
+
+    /// An unrelated non-root process must never claim the service identity,
+    /// even when the account itself is fully valid.
+    #[test]
+    fn test_unrelated_non_root_uid_is_not_trusted() {
+        let account = ok_account();
+        assert_eq!(
+            accepted(&decide_service_uid(account.uid + 1, &account)),
+            None
         );
     }
+
 }

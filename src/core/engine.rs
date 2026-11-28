@@ -1,12 +1,82 @@
 //! lifecycle orchestrator coordinating doh dns proxy, iptables filtering, and ebpf desync engine.
 
 use std::sync::Arc;
+use std::time::Duration;
+#[cfg(unix)]
 use tokio::signal::unix::{signal, SignalKind};
+#[cfg(windows)]
+use tokio::sync::watch;
 use tracing::{error, info, warn};
+
+/// Bounded DNS restore retries: a transient failure must not strand the host
+/// resolver pointed at a listener that is about to be torn down.
+const DNS_RESTORE_ATTEMPTS: usize = 3;
+const DNS_RESTORE_RETRY_DELAY: Duration = Duration::from_millis(50);
+/// Real (bounded) window during which the listener genuinely stays up after a
+/// failed restore, so in-flight queries can finish before process exit.
+const DNS_RESTORE_GRACE: Duration = Duration::from_millis(250);
+
+#[cfg(test)]
+mod restore_hook {
+    use std::cell::RefCell;
+
+    thread_local! {
+        /// Test-only replacement for the platform DNS restore. Each unit test
+        /// runs on its own thread, so hooks cannot leak between tests.
+        pub(super) static RESTORE: RefCell<Option<Box<dyn Fn() -> Result<(), String>>>> =
+            const { RefCell::new(None) };
+    }
+}
+
+fn restore_system_dns_once() -> Result<(), String> {
+    #[cfg(test)]
+    {
+        if let Some(outcome) =
+            restore_hook::RESTORE.with(|slot| slot.borrow().as_ref().map(|f| (f.as_ref())()))
+        {
+            return outcome;
+        }
+    }
+    restore_system_dns().map_err(|e| e.to_string())
+}
+
+/// Generic bounded retry: `op` is attempted at most `attempts` times and
+/// `backoff` runs only between attempts. Kept generic so tests need no sleeping.
+fn retry_with_backoff<T, E, F, S>(attempts: usize, mut op: F, mut backoff: S) -> Result<T, E>
+where
+    F: FnMut() -> Result<T, E>,
+    S: FnMut(),
+{
+    debug_assert!(attempts >= 1);
+    let mut last = None;
+    for attempt in 1..=attempts {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(e) => {
+                last = Some(e);
+                if attempt < attempts {
+                    backoff();
+                }
+            }
+        }
+    }
+    Err(last.expect("at least one attempt was made"))
+}
+
+fn restore_dns_with_retry() -> Result<(), String> {
+    retry_with_backoff(DNS_RESTORE_ATTEMPTS, restore_system_dns_once, || {
+        std::thread::sleep(DNS_RESTORE_RETRY_DELAY)
+    })
+}
+
+#[cfg(unix)]
+const ENGINE_NAME: &str = "eBPF sock_ops";
+#[cfg(windows)]
+const ENGINE_NAME: &str = "WinDivert";
 
 use crate::app::config::Config;
 use crate::core::autottl::{AutoTtlConfig, AutoTtlEstimator};
-use crate::core::ebpf::{has_service_privileges, BpfManager, BpfManagerConfig};
+use crate::core::ebpf::{has_service_privileges, PacketManager, PacketManagerConfig};
 use crate::core::firewall::{
     block_quic, block_stun, disable_kill_switch, disable_network_lockdown, enable_kill_switch,
     enable_network_lockdown, unblock_quic, unblock_stun,
@@ -18,18 +88,20 @@ use crate::dns::{
 pub struct Engine {
     cfg: Config,
     dns_server: Option<Arc<DnsServer>>,
-    bpf_manager: BpfManager,
+    bpf_manager: PacketManager,
     applied_quic: bool,
     applied_stun: bool,
     applied_kill: bool,
     applied_dns: bool,
+    #[cfg(windows)]
+    stop_rx: Option<watch::Receiver<bool>>,
+    #[cfg(windows)]
+    ready_tx: Option<watch::Sender<bool>>,
 }
 
 impl Engine {
-    // initializes engine subsystems and configures runtime parameters
     pub fn new(cfg: Config) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         cfg.validate()?;
-        // resolve upstream doh resolver ips to populate bpf exclusion map
         let exclude_ips = if cfg.doh_enabled {
             extract_upstream_ips(&cfg.doh_upstream, &cfg.doh_bootstrap_ips)
         } else {
@@ -41,7 +113,6 @@ impl Engine {
             Vec::new()
         };
 
-        // configure dynamic auto-ttl estimator with boundary bounds
         let auto_ttl_config = AutoTtlConfig {
             enabled: cfg.auto_ttl,
             default_ttl: cfg.fake_ttl,
@@ -50,8 +121,7 @@ impl Engine {
         };
         let auto_ttl_estimator = AutoTtlEstimator::new(auto_ttl_config);
 
-        // assemble bpf manager configuration parameters
-        let bpf_cfg = BpfManagerConfig {
+        let bpf_cfg = PacketManagerConfig {
             mss: cfg.mss,
             min_mss: cfg.min_mss,
             restore_mss: cfg.restore_mss,
@@ -67,7 +137,6 @@ impl Engine {
             auto_ttl_estimator,
         };
 
-        // instantiate local doh proxy server on 127.0.0.1:53
         let dns_server = if cfg.doh_enabled {
             Some(Arc::new(DnsServer::new(
                 &cfg.doh_upstream,
@@ -80,7 +149,7 @@ impl Engine {
             None
         };
 
-        let bpf_manager = BpfManager::new(bpf_cfg);
+        let bpf_manager = PacketManager::new(bpf_cfg);
 
         Ok(Self {
             cfg,
@@ -90,35 +159,56 @@ impl Engine {
             applied_stun: false,
             applied_kill: false,
             applied_dns: false,
+            #[cfg(windows)]
+            stop_rx: None,
+            #[cfg(windows)]
+            ready_tx: None,
         })
     }
 
-    // starts all subsystems and blocks awaiting sigint or sigterm termination signals
+    /// Windows service stop channel; shutdown remains the single cleanup path.
+    #[cfg(windows)]
+    pub fn set_stop_receiver(&mut self, rx: watch::Receiver<bool>) {
+        self.stop_rx = Some(rx);
+    }
+
+    /// Handle used by the SCM control code 128 (Flush Cache).
+    #[cfg(windows)]
+    pub fn dns_handle(&self) -> Option<Arc<DnsServer>> {
+        self.dns_server.clone()
+    }
+
+    /// Signals SCM readiness once the engine loop is up.
+    #[cfg(windows)]
+    pub fn set_ready_sender(&mut self, tx: watch::Sender<bool>) {
+        self.ready_tx = Some(tx);
+    }
+
     pub async fn run(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        // L1 rootless-ready gate: uid 0 OR the dedicated service user holding
-        // the unit's capability set (see has_service_privileges). Plain
-        // unprivileged users are still refused before anything is touched.
         if !has_service_privileges() {
-            return Err(
-                "albus requires root or the albus service user (see User= in albus.service) — run with sudo".into(),
-            );
+            #[cfg(unix)]
+            {
+                return Err(
+                    "root or the albus service user required — run with sudo".into(),
+                );
+            }
+            #[cfg(windows)]
+            {
+                return Err(
+                    "Administrator required (WinDivert driver + port 53) — run elevated".into(),
+                );
+            }
         }
 
-        // EBPF-01: every firewall control below is now fallible, and the
-        // `applied_*` flags and the "... ACTIVE" journal lines are bound to the
-        // kernel-side outcome. Previously these calls returned `()`, so a
-        // non-zero iptables exit (xtables lock contention, a legacy/nft
-        // backend mismatch, a missing xt_comment or REJECT target, a rejected
-        // transaction) was indistinguishable from success and the daemon
-        // recorded a lie the operator would later read as the control being in
-        // place.
+        // Restore DNS left behind by an unclean previous run.
+        #[cfg(windows)]
+        match crate::dns::cleanup_system_dns() {
+            Ok(true) => info!("restored a stale DNS configuration left by a previous run"),
+            Ok(false) => {}
+            Err(e) => warn!("could not check for a stale DNS snapshot: {}", e),
+        }
 
-        // 1. insert iptables rules dropping udp 443 (quic fallback) and stun ports (webrtc leak protection)
-        //
-        // QUIC forcing and STUN blocking are evasion *hygiene*, not a
-        // confidentiality control: if the kernel refuses them the daemon is
-        // still correct, just less opaque. Warn with the real reason, leave
-        // applied_* false, and keep going.
+
         if self.cfg.block_quic {
             match block_quic() {
                 Ok(()) => self.applied_quic = true,
@@ -140,21 +230,12 @@ impl Engine {
             }
         }
 
-        // 2. kill-switch applies even without DoH (fail-closed for plaintext DNS)
-        //
-        // This one IS a confidentiality control, and it can be the only one --
-        // that is the whole point of "applies even without DoH". Continuing
-        // after a failed install would point /etc/resolv.conf at the daemon
-        // while non-loopback plaintext DNS is wide open, and then log
-        // "Kill-Switch ACTIVE". Abort instead: this runs BEFORE resolv.conf is
-        // touched, so the machine is left exactly as we found it rather than
-        // half-configured, and the operator gets the kernel-side reason.
+        // Kill-switch is fail-closed: abort before touching DNS if the rule cannot be installed.
         if self.cfg.kill_switch {
             match enable_kill_switch() {
                 Ok(()) => self.applied_kill = true,
                 Err(e) => {
-                    // Undo whatever did install, so we do not leave a partial
-                    // kill-switch behind on the way out.
+                    // Undo partial install so no kill-switch rules leak on exit.
                     if let Err(ce) = disable_kill_switch() {
                         warn!(
                             "kill-switch rollback after a failed install also failed ({}): \
@@ -173,7 +254,6 @@ impl Engine {
             }
         }
 
-        // 3. bind udp listener on 127.0.0.1:53 and update /etc/resolv.conf
         if let Some(ref dns) = self.dns_server {
             dns.start().await?;
             if let Err(e) = set_system_dns() {
@@ -188,116 +268,139 @@ impl Engine {
             info!("encrypted DNS active");
         }
 
-        // 4. attach ebpf sock_ops bytecode to cgroup v2 hierarchy and spawn raw socket injector
         match self.bpf_manager.start(self.dns_server.clone()) {
             Ok(_) => {
-                // EBPF-03: only claim "active" when the userspace half can
-                // actually receive kernel events. A partial perf-reader set
-                // still shrinks TCP_MAXSEG (kernel-side) but silently misses
-                // decoy injection for the CPUs without a reader, so the
-                // announcement has to say which of the two happened.
                 let complete = self.bpf_manager.readers_complete();
                 let readers = self.bpf_manager.reader_count();
                 if complete {
-                    info!(readers = readers, "eBPF sock_ops DPI bypass engine active");
+                    info!(readers = readers, "{} DPI bypass engine active", ENGINE_NAME);
                 } else {
                     warn!(
                         readers = readers,
-                        "eBPF sock_ops DPI bypass engine DEGRADED — attached and                          fragmenting, but perf readers are missing on some CPUs,                          so decoy ClientHello injection will miss connections                          handled by them"
+                        "{} DEGRADED — perf readers missing on some CPUs; decoy injection may miss flows",
+                        ENGINE_NAME
                     );
                 }
             }
             Err(e) => {
+                // On Windows the packet engine is the firewall; refusing avoids unenforced policy.
+                #[cfg(windows)]
+                if self.cfg.kill_switch {
+                    if self.applied_dns {
+                        crate::dns::system::revert_resolvectl_dns();
+                        let _ = restore_system_dns();
+                        if let Some(ref dns) = self.dns_server {
+                            dns.stop();
+                        }
+                        self.applied_dns = false;
+                    }
+                    self.cleanup_firewall_only();
+                    return Err(format!(
+                        "WinDivert unavailable ({}) with kill-switch enabled; refusing to start. \
+                         DNS and policy rolled back.",
+                        e
+                    )
+                    .into());
+                }
                 warn!(
-                    "eBPF sock_ops engine unavailable ({}). Encrypted DNS remains active, packet-level DPI bypass disabled",
-                    e
+                    "{} engine unavailable ({}); DNS stays active, DPI bypass off",
+                    ENGINE_NAME, e
                 );
                 if self.cfg.network_lockdown {
-                    // Lockdown is the last line of defence: with the eBPF engine
-                    // down it is the only thing standing between the user and an
-                    // unfragmented, undecoyed connection. If it cannot be
-                    // installed then there is no packet-level control at all,
-                    // and continuing would mean running with nothing while
-                    // reporting otherwise. Stop and say so.
+                    // Last defence: install an OS-enforced block. On Windows this
+                    // programs Windows Firewall rules (not just an AtomicBool whose
+                    // only reader is the packet loop that failed to start); on Linux
+                    // it installs the existing iptables DROP rules. A failure is
+                    // fatal so we never signal readiness with an unenforced policy.
                     match enable_network_lockdown() {
-                        Ok(()) => {}
+                        Ok(()) => info!(
+                            "fail-closed network lockdown installed; running DNS-only"
+                        ),
                         Err(e) => {
                             self.cleanup_firewall_only();
                             return Err(format!(
-                                "eBPF DPI bypass is unavailable AND network lockdown could not \
-                                 be installed ({}). With no DPI bypass and no packet filter there \
-                                 is no protection left to provide; refusing to run.",
+                                "no DPI engine and no OS-enforced lockdown ({}); \
+                                 refusing to report ready",
                                 e
                             )
                             .into());
                         }
                     }
                 } else {
-                    warn!("network_lockdown is OFF — web traffic will flow without DPI bypass. Enable with --network-lockdown for fail-closed mode");
+                    warn!("network_lockdown OFF — no DPI bypass; use --network-lockdown for fail-closed mode");
                 }
             }
         }
+
+        // Signal SCM readiness once the loop is up (or DNS-only fallback).
+        #[cfg(windows)]
+        if let Some(ready) = self.ready_tx.as_ref() {
+            let _ = ready.send(true);
+        }
+
 
         info!("albus is running — press Ctrl+C to stop");
 
-        // 5. block awaiting asynchronous signal trap (ctrl-c, sigterm, sigusr1 cache flush, or sighup config reload)
-        let mut sigterm = signal(SignalKind::terminate())?;
-        let mut sigusr1 = signal(SignalKind::user_defined1())?;
-        let mut sighup = signal(SignalKind::hangup())?;
+        #[cfg(unix)]
+        {
+            let mut sigterm = signal(SignalKind::terminate())?;
+            let mut sigusr1 = signal(SignalKind::user_defined1())?;
+            let mut sighup = signal(SignalKind::hangup())?;
 
-        loop {
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {
-                    info!("Ctrl+C received, shutting down...");
-                    break;
-                }
-                _ = sigterm.recv() => {
-                    info!("SIGTERM received, shutting down...");
-                    break;
-                }
-                _ = sigusr1.recv() => {
-                    if let Some(ref dns) = self.dns_server {
-                        dns.flush_cache();
+            loop {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {
+                        info!("Ctrl+C received, shutting down...");
+                        break;
                     }
-                }
-                _ = sighup.recv() => {
-                    info!("SIGHUP received — reloading eBPF maps live (firewall/DNS changes require restart)...");
-                    self.reload_config();
+                    _ = sigterm.recv() => {
+                        info!("SIGTERM received, shutting down...");
+                        break;
+                    }
+                    _ = sigusr1.recv() => {
+                        if let Some(ref dns) = self.dns_server {
+                            dns.flush_cache();
+                        }
+                    }
+                    _ = sighup.recv() => {
+                        info!("SIGHUP — reloading maps (firewall/DNS need restart)");
+                        self.reload_config();
+                    }
                 }
             }
         }
 
-        self.shutdown();
+        // Windows has no SIGHUP/SIGUSR1; Ctrl+C is the shutdown signal.
+        #[cfg(windows)]
+        {
+            loop {
+                if let Some(stop_rx) = self.stop_rx.as_mut() {
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {
+                            info!("Ctrl+C received, shutting down...");
+                            break;
+                        }
+                        changed = stop_rx.changed() => {
+                            if changed.is_err() || *stop_rx.borrow() {
+                                info!("service stop signal received, shutting down...");
+                                break;
+                            }
+                        }
+                    }
+                } else if tokio::signal::ctrl_c().await.is_ok() {
+                    info!("Ctrl+C received, shutting down...");
+                    break;
+                }
+            }
+        }
+
+        // Fail closed: a DNS restore failure must surface to the caller instead
+        // of being hidden behind a successful return.
+        self.shutdown()?;
         Ok(())
     }
 
-    // reloads eBPF-relevant configuration live without process restart.
-    //
-    // EBPF-02: the commit used to be a block of unconditional field
-    // assignments placed AFTER the reload_maps call, on both arms. Two defects
-    // shared that block:
-    //
-    //   1. On failure the daemon's memory adopted a configuration the kernel
-    //      had rejected. That directly breaks the invariant `BpfManager::
-    //      reload_maps` works hard to hold ("on mid-sequence failure best-effort
-    //      restore the old sets so the kernel never sits half-migrated while
-    //      memory claims either version"), one level up. The durable consequence
-    //      is on the NEXT reload: `reload_maps` uses `&self.cfg` as the delete-set
-    //      for `sync_target_ports` / `sync_exclude_ips*`, so a diverged baseline
-    //      means any kernel-resident port or excluded IP missing from the
-    //      diverged cfg is never deleted and keeps being applied indefinitely,
-    //      until a restart.
-    //
-    //   2. The merge also assigned seven fields the running injector can never
-    //      read. fake_ttl, fake_sni, fake_bad_checksum, auto_ttl, min_ttl,
-    //      max_ttl and pqc are captured BY VALUE into the worker closure at
-    //      start, so no SIGHUP can change the decoy payload, decoy TTL,
-    //      bad-checksum flag or PQC set. Recording the new values made the
-    //      operator's file and the daemon's memory agree with each other while
-    //      neither the kernel maps nor the injected packets did.
-    //
-    // Both are now structural rather than a matter of placement: the commit
-    // lives in `apply_reload`, after the `?`.
+    // Hot-reload map-backed fields only; commit memory after the kernel accepts them.
     pub fn reload_config(&mut self) {
         let new_cfg = Config::load_or_default();
         if let Err(e) = new_cfg.validate() {
@@ -313,8 +416,7 @@ impl Engine {
         }
     }
 
-    /// Applies `new_cfg` to the running engine, committing to memory only after
-    /// the kernel has accepted every map push.
+    /// Applies `new_cfg` after the kernel accepts every map push.
     fn apply_reload(
         &mut self,
         new_cfg: &Config,
@@ -335,33 +437,7 @@ impl Engine {
             warn!("firewall/DNS-affecting options changed — restart albus to apply (hot-reload skipped for those)");
         }
 
-        // EBPF-02: these are restart-required for a different reason than the
-        // flags above. They are not kernel maps at all — the worker closure
-        // captured them BY VALUE at start, so no SIGHUP can change what the
-        // running injector emits. Saying only "firewall/DNS options" would leave
-        // an operator who changed fake_sni or pqc believing it took effect.
-        let mut restart_only = Vec::new();
-        if new_cfg.fake_ttl != self.cfg.fake_ttl {
-            restart_only.push("fake_ttl");
-        }
-        if new_cfg.fake_sni != self.cfg.fake_sni {
-            restart_only.push("fake_sni");
-        }
-        if new_cfg.fake_bad_checksum != self.cfg.fake_bad_checksum {
-            restart_only.push("fake_bad_checksum");
-        }
-        if new_cfg.auto_ttl != self.cfg.auto_ttl {
-            restart_only.push("auto_ttl");
-        }
-        if new_cfg.min_ttl != self.cfg.min_ttl {
-            restart_only.push("min_ttl");
-        }
-        if new_cfg.max_ttl != self.cfg.max_ttl {
-            restart_only.push("max_ttl");
-        }
-        if new_cfg.pqc != self.cfg.pqc {
-            restart_only.push("pqc");
-        }
+        let restart_only = Self::restart_only_fields(&self.cfg, new_cfg);
         if !restart_only.is_empty() {
             warn!(
                 "injector-payload options changed ({}): restart albus to apply — these \
@@ -390,7 +466,7 @@ impl Engine {
         let auto_ttl_estimator = AutoTtlEstimator::new(auto_ttl_config);
 
         // only hot-reload eBPF-safe fields; keep firewall/DNS identity from running cfg
-        let bpf_cfg = BpfManagerConfig {
+        let bpf_cfg = PacketManagerConfig {
             mss: new_cfg.mss,
             min_mss: new_cfg.min_mss,
             restore_mss: new_cfg.restore_mss,
@@ -406,48 +482,43 @@ impl Engine {
             auto_ttl_estimator,
         };
 
-        // The `?` is the transaction boundary: on failure nothing below runs and
-        // self.cfg keeps describing what the kernel is actually doing.
+        // `?` is the transaction boundary: keep `self.cfg` matching the kernel.
         self.bpf_manager.reload_maps(&bpf_cfg)?;
 
-        // FP-16: honest log — exclusion IPs and cgroup are intentionally
-        // NOT reloaded (restart-required); only ports/MSS-class fields are.
         info!(
-            "Live eBPF map reload successful (target ports & MSS updated; exclusion IPs/cgroup unchanged — restart to apply those)"
+            "maps reloaded (ports/MSS; exclusions/cgroup need restart)"
         );
 
-        // Commit exactly the fields the kernel accepted and the worker closure
-        // can observe. Nothing else: the seven injector-payload fields above
-        // would make memory disagree with the running process.
+        // Commit only kernel-accepted fields to keep memory in sync with the process.
         Self::apply_hot_reloadable(&mut self.cfg, new_cfg);
         Ok(())
     }
 
-    /// Copies the SIGHUP-applicable fields from `new_cfg` into the running
-    /// configuration.
-    ///
-    /// EBPF-02: the previous list also included `fake_ttl`, `fake_sni`,
-    /// `fake_bad_checksum`, `auto_ttl`, `min_ttl`, `max_ttl` and `pqc`. Those
-    /// are captured by value into the injector worker closure when the engine
-    /// starts, so no live reload can change them; committing them made the
-    /// daemon claim a decoy payload and TTL that were never applied.
+    /// Fields captured by value at engine start: changing them needs a restart.
+    fn restart_only_fields(old: &Config, new: &Config) -> Vec<&'static str> {
+        let mut names = Vec::new();
+        if new.fake_ttl != old.fake_ttl { names.push("fake_ttl"); }
+        if new.fake_sni != old.fake_sni { names.push("fake_sni"); }
+        if new.fake_bad_checksum != old.fake_bad_checksum { names.push("fake_bad_checksum"); }
+        if new.auto_ttl != old.auto_ttl { names.push("auto_ttl"); }
+        if new.min_ttl != old.min_ttl { names.push("min_ttl"); }
+        if new.max_ttl != old.max_ttl { names.push("max_ttl"); }
+        if new.pqc != old.pqc { names.push("pqc"); }
+        names
+    }
+
+    /// Copies live-reloadable fields from `new_cfg` into the running config.
     fn apply_hot_reloadable(target: &mut Config, new_cfg: &Config) {
         target.mss = new_cfg.mss;
         target.min_mss = new_cfg.min_mss;
         target.restore_mss = new_cfg.restore_mss;
         target.restore_after_bytes = new_cfg.restore_after_bytes;
         target.ports = new_cfg.ports.clone();
-        // `verbose` is read at each log site, so unlike the injector fields it
-        // genuinely takes effect without a restart.
+        // `verbose` is read live, unlike injector fields captured at start.
         target.verbose = new_cfg.verbose;
     }
 
     fn cleanup_firewall_only(&mut self) {
-        // EBPF-01 / SUPPLY-03: the delete helpers return how many rules they actually
-        // removed, or Err when the removal state could not be established. Both
-        // are reported: a residual rule is a stranded fail-closed DROP, which is
-        // exactly the condition that leaves a host with no outbound network and
-        // no explanation.
         let mut removed = 0usize;
         let mut teardown_ok = true;
         let mut steps: Vec<(&str, crate::core::firewall::FwCount)> = Vec::new();
@@ -490,41 +561,76 @@ impl Engine {
         }
     }
 
-    // restores kernel socket options, removes iptables rules, and restores system dns
-    // order: stop injection first, then DNS restore, then firewall open (no leak window)
-    pub fn shutdown(&mut self) {
+    // Order matters: stop injection, restore DNS, then firewall (no leak window).
+    /// Returns an error when DNS could not be restored so `run()` cannot report a
+    /// clean shutdown while the host resolver is left in an unknown state.
+    pub fn shutdown(&mut self) -> Result<(), String> {
         self.bpf_manager.stop();
 
-        // DNS-04: the listener is only stopped once the host's resolver
-        // configuration has actually been put back. This used to warn on a failed
-        // restore and then stop it anyway: /etc/resolv.conf still pointed at
-        // 127.0.0.1:53, so every process on the machine lost resolution — and
-        // with the kill-switch DROP rules possibly still installed it could not
-        // fall back either. A refused restore (nothing to restore from) must not
-        // be followed by tearing down the only working resolver.
-        let mut safe_to_stop_listener = true;
+        let mut restore_failure: Option<String> = None;
         if self.applied_dns {
-            match restore_system_dns() {
+            match restore_dns_with_retry() {
                 Ok(()) => info!("system DNS restored"),
                 Err(e) => {
-                    safe_to_stop_listener = false;
+                    restore_failure = Some(e.clone());
+                    // The old `safe_to_stop_listener` flag promised the listener
+                    // would stay up, but run() returns immediately after shutdown
+                    // and drops the tokio runtime, aborting that task. Keep the
+                    // listener genuinely alive for a bounded grace period (in-flight
+                    // queries finish), then stop it and state the truth: the process
+                    // is exiting, no listener can survive, and the host resolver may
+                    // need a manual repair.
                     error!(
-                        "failed to restore system DNS: {}. Leaving the DNS listener RUNNING \
-                         so the host keeps resolving through albus; /etc/resolv.conf must be \
-                         fixed by hand (sudo albus cleanup) before this listener is stopped.",
-                        e
+                        "failed to restore system DNS after {} bounded attempts: {}. Keeping \
+                         the DNS listener up for a further {:?}, then stopping it: this process \
+                         is exiting and its tokio runtime will be torn down, so no listener can \
+                         be left running. The host resolver may still point at 127.0.0.1 and must \
+                         be repaired manually (e.g. `sudo albus cleanup`).",
+                        DNS_RESTORE_ATTEMPTS, e, DNS_RESTORE_GRACE
                     );
+                    std::thread::sleep(DNS_RESTORE_GRACE);
                 }
             }
             self.applied_dns = false;
         }
+        // Always stop the listener: there is no mechanism that keeps a spawned
+        // task alive after run() returns.
         if let Some(ref dns) = self.dns_server {
-            if safe_to_stop_listener {
-                dns.stop();
-            }
+            dns.stop();
         }
 
         self.cleanup_firewall_only();
+
+        match restore_failure {
+            Some(e) => Err(format!("system DNS could not be restored: {}", e)),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Last-resort idempotent cleanup. Unconditional (not just `cfg(windows)`) so
+/// Unix early returns — signal registration failure and the packet-engine /
+/// lockdown failure branch — cannot strand DNS or firewall state.
+impl Drop for Engine {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod service_stop_tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn test_stop_signal_and_dns_handle_are_available() {
+        let mut cfg = Config::default();
+        cfg.doh_enabled = false;
+        let mut engine = Engine::new(cfg).unwrap();
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        engine.set_stop_receiver(rx);
+        assert!(engine.dns_handle().is_none(), "no DNS server before run");
+        tx.send(true).unwrap();
     }
 }
 
@@ -536,17 +642,11 @@ mod reload_commit_tests {
         Config::default()
     }
 
-    /// EBPF-02, the observable half: a SIGHUP that changes ONLY the fields the
-    /// running injector cannot observe must leave memory describing the running
-    /// process. On unpatched source all of these were copied into self.cfg, so
-    /// the operator's file and the daemon's memory agreed while neither the
-    /// kernel maps nor the injected packets did.
     #[test]
     fn test_injector_payload_fields_are_not_committed() {
         let mut running = cfg();
         let mut reloaded = cfg();
 
-        // Only the seven restart-required fields differ.
         reloaded.fake_ttl = 42;
         reloaded.fake_sni = Some("cdn.example".into());
         reloaded.fake_bad_checksum = true;
@@ -579,8 +679,6 @@ mod reload_commit_tests {
         assert_eq!(running.pqc, before.pqc, "pqc must not change");
     }
 
-    /// The positive path: the fields the kernel maps actually carry must be
-    /// committed, so the fix did not simply freeze the config.
     #[test]
     fn test_map_backed_fields_are_committed() {
         let mut running = cfg();
@@ -600,8 +698,7 @@ mod reload_commit_tests {
         assert_eq!(running.ports, vec![443, 8443]);
     }
 
-    /// `verbose` is read at every log site, so unlike the injector fields it is
-    /// genuinely live. Committing it is correct, not an oversight.
+    /// `verbose` is read live, so it is committed.
     #[test]
     fn test_verbose_is_committed_because_it_is_read_live() {
         let mut running = cfg();
@@ -611,83 +708,181 @@ mod reload_commit_tests {
         assert_eq!(running.verbose, reloaded.verbose);
     }
 
-    /// And the transactional half: the commit must sit AFTER the `?` that
-    /// propagates a kernel rejection. This is the durable defect — a diverged
-    /// baseline makes the next reload compute the wrong delete-set, so a removed
-    /// target port is never deleted and keeps being applied until a restart.
+    /// A fresh engine has no maps, so rejection is deterministic.
     #[test]
-    fn test_commit_occurs_after_the_kernel_accepts() {
-        let src = include_str!("engine.rs");
-        let prod = src
-            .split_once(
-                "
-#[cfg(test)]
-mod reload_commit_tests",
-            )
-            .map(|(p, _)| p)
-            .unwrap_or(src);
+    fn test_rejected_reload_does_not_commit_to_memory() {
+        let mut before = cfg();
+        before.doh_enabled = false; // avoid binding port 53 in tests
+        let mut reloaded = before.clone();
+        reloaded.mss = 1300;
+        reloaded.min_mss = 1100;
+        reloaded.restore_mss = 1460;
+        reloaded.restore_after_bytes = 9_000_000;
+        reloaded.ports = vec![443, 8443];
+        reloaded.verbose = !before.verbose;
 
-        let at = prod.find("fn apply_reload(").expect("apply_reload");
-        // Bound at the NEXT method so the window cannot spill into unrelated code.
-        let body = {
-            let tail = &prod[at..];
-            let end = tail.find("fn apply_hot_reloadable").unwrap_or(tail.len());
-            &tail[..end]
-        };
-        let reject = body
-            .find("self.bpf_manager.reload_maps(&bpf_cfg)?;")
-            .expect("the propagating reload call");
-        let commit = body
-            .find("Self::apply_hot_reloadable(&mut self.cfg, new_cfg);")
-            .expect("the commit");
+        let mut engine = Engine::new(before.clone()).unwrap();
 
+        // No maps loaded -> rejection happens before the commit.
         assert!(
-            reject < commit,
-            "EBPF-02: the commit must come after the fallible reload, otherwise a \\
-             rejected config is adopted in memory anyway"
+            engine.apply_reload(&reloaded).is_err(),
+            "reload with no loaded maps must be rejected"
         );
-        assert!(
-            !body.contains("if let Err(e) = self.bpf_manager.reload_maps"),
-            "the reload error must propagate with `?`, not be logged and ignored"
-        );
+
+        // A diverged baseline would break the next reload's delete-set.
+        assert_eq!(engine.cfg.mss, before.mss);
+        assert_eq!(engine.cfg.min_mss, before.min_mss);
+        assert_eq!(engine.cfg.restore_mss, before.restore_mss);
+        assert_eq!(engine.cfg.restore_after_bytes, before.restore_after_bytes);
+        assert_eq!(engine.cfg.ports, before.ports);
+        assert_eq!(engine.cfg.verbose, before.verbose);
     }
 
-    /// The restart-required warning must actually name the injector fields, so
-    /// an operator who changed fake_sni or pqc is told it needs a restart
-    /// instead of being left to assume it took effect.
     #[test]
     fn test_restart_warning_names_the_injector_fields() {
-        let src = include_str!("engine.rs");
-        let prod = src
-            .split_once(
-                "
+        let mut reloaded = Config::default();
+        reloaded.fake_ttl += 1;
+        reloaded.fake_sni = Some("example.test".into());
+        reloaded.fake_bad_checksum = !reloaded.fake_bad_checksum;
+        reloaded.auto_ttl = !reloaded.auto_ttl;
+        reloaded.min_ttl += 1;
+        reloaded.max_ttl += 1;
+        reloaded.pqc = !reloaded.pqc;
+        let names = Engine::restart_only_fields(&Config::default(), &reloaded);
+        assert_eq!(names, vec![
+            "fake_ttl", "fake_sni", "fake_bad_checksum", "auto_ttl",
+            "min_ttl", "max_ttl", "pqc"
+        ]);
+    }
+}
+
 #[cfg(test)]
-mod reload_commit_tests",
-            )
-            .map(|(p, _)| p)
-            .unwrap_or(src);
-        let at = prod
-            .find("let mut restart_only = Vec::new();")
-            .expect("restart_only list");
-        let block = &prod[at..(at + 1600).min(prod.len())];
-        for field in [
-            "fake_ttl",
-            "fake_sni",
-            "fake_bad_checksum",
-            "auto_ttl",
-            "min_ttl",
-            "max_ttl",
-            "pqc",
-        ] {
-            assert!(
-                block.contains(field),
-                "the restart-required warning must name {}",
-                field
-            );
-        }
-        assert!(
-            block.contains("captured by value at start"),
-            "the warning must say WHY these are not hot-reloadable"
+mod shutdown_guard_tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    fn test_cfg() -> Config {
+        let mut cfg = Config::default();
+        cfg.doh_enabled = false; // no listener bind / host DNS write in tests
+        cfg.kill_switch = false;
+        cfg.network_lockdown = false; // avoids touching the OS firewall backend
+        cfg.block_quic = false;
+        cfg.block_stun = false;
+        cfg
+    }
+
+    fn set_restore_hook(hook: Box<dyn Fn() -> Result<(), String>>) {
+        restore_hook::RESTORE.with(|slot| *slot.borrow_mut() = Some(hook));
+    }
+
+    fn clear_restore_hook() {
+        restore_hook::RESTORE.with(|slot| *slot.borrow_mut() = None);
+    }
+
+    #[test]
+    fn test_retry_stops_on_success_and_is_bounded() {
+        let attempts = RefCell::new(0);
+        let backoffs = RefCell::new(0);
+        let result: Result<String, ()> = retry_with_backoff(
+            4,
+            || {
+                *attempts.borrow_mut() += 1;
+                if *attempts.borrow() < 3 {
+                    Err(())
+                } else {
+                    Ok("restored".to_string())
+                }
+            },
+            || *backoffs.borrow_mut() += 1,
         );
+        assert_eq!(result.unwrap(), "restored");
+        assert_eq!(*attempts.borrow(), 3);
+        assert_eq!(*backoffs.borrow(), 2, "no backoff after the final attempt");
+    }
+
+    #[test]
+    fn test_retry_returns_last_error_after_bounded_attempts() {
+        let attempts = RefCell::new(0);
+        let backoffs = RefCell::new(0);
+        let result: Result<(), String> = retry_with_backoff(
+            3,
+            || {
+                *attempts.borrow_mut() += 1;
+                Err(format!("attempt {}", *attempts.borrow()))
+            },
+            || *backoffs.borrow_mut() += 1,
+        );
+        assert_eq!(result.unwrap_err(), "attempt 3");
+        assert_eq!(*attempts.borrow(), 3);
+        assert_eq!(*backoffs.borrow(), 2);
+    }
+
+    #[test]
+    fn test_shutdown_rolls_back_dns_without_touching_host() {
+        let calls = Rc::new(RefCell::new(0));
+        let counter = calls.clone();
+        set_restore_hook(Box::new(move || {
+            *counter.borrow_mut() += 1;
+            Ok(())
+        }));
+
+        let mut engine = Engine::new(test_cfg()).unwrap();
+        engine.applied_dns = true;
+        engine.shutdown().expect("restore succeeded");
+        assert_eq!(*calls.borrow(), 1, "DNS restore must run exactly once");
+        assert!(!engine.applied_dns);
+        clear_restore_hook();
+    }
+
+    /// The Unix early-return paths (signal registration failure and the
+    /// engine/lockdown failure branch) never reach the tail shutdown() call;
+    /// the unconditional Drop guard must still roll state back.
+    #[test]
+    fn test_drop_rolls_back_dns_on_early_return_path() {
+        let calls = Rc::new(RefCell::new(0));
+        let counter = calls.clone();
+        set_restore_hook(Box::new(move || {
+            *counter.borrow_mut() += 1;
+            Ok(())
+        }));
+
+        {
+            let mut engine = Engine::new(test_cfg()).unwrap();
+            engine.applied_dns = true;
+            // No explicit shutdown(): simulate an early return from run().
+        }
+        assert_eq!(
+            *calls.borrow(),
+            1,
+            "Drop must restore DNS even when run() returns early"
+        );
+        clear_restore_hook();
+    }
+
+    /// A persistent restore failure must fail closed (return an error), be
+    /// bounded, and never claim that a listener was left running.
+    #[test]
+    fn test_shutdown_fails_closed_when_restore_keeps_failing() {
+        let attempts = Rc::new(RefCell::new(0));
+        let counter = attempts.clone();
+        set_restore_hook(Box::new(move || {
+            *counter.borrow_mut() += 1;
+            Err("synthetic restore failure".to_string())
+        }));
+
+        let mut engine = Engine::new(test_cfg()).unwrap();
+        engine.applied_dns = true;
+        let err = engine
+            .shutdown()
+            .expect_err("an unrecoverable DNS restore failure must fail closed");
+        assert!(
+            err.contains("could not be restored"),
+            "the error must name the unresolved DNS state: {}",
+            err
+        );
+        assert_eq!(*attempts.borrow(), DNS_RESTORE_ATTEMPTS);
+        assert!(!engine.applied_dns);
+        clear_restore_hook();
     }
 }

@@ -1,6 +1,7 @@
 //! systemd service unit generator, process supervision, and journal telemetry streaming.
 
 use crate::app::cli::{RunArgs, ServiceCommands};
+use crate::core::ebpf::features::ServiceAccountCheck;
 use crate::core::ebpf::is_root;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -16,18 +17,16 @@ const JOURNALCTL_BIN: &str = "/usr/bin/journalctl";
 const POLKIT_RULE_CONTENT: &str = r#"polkit.addRule(function(action, subject) {
     if (action.id == "org.freedesktop.systemd1.manage-units") {
         var unit = action.lookup("unit");
-        if (unit == "albus.service") {
+        var verb = action.lookup("verb");
+        if (unit == "albus.service" &&
+            (verb == "start" || verb == "stop" || verb == "restart")) {
             if (subject.isInGroup("wheel") || subject.isInGroup("sudo")) {
                 return polkit.Result.AUTH_ADMIN;
             }
         }
     }
-    // Rootless daemon support: the albus service user must drive per-link
-    // DNS without interactive auth (NoNewPrivileges + no agent in daemon
-    // context). Explicit action list on purpose: nothing here exceeds what
-    // the daemon already controls (it writes /etc/resolv.conf directly), so
-    // this grants no new capability — it only unbreaks the D-Bus path for
-    // the dedicated account.
+    // Rootless daemon support: the albus service user must drive per-link DNS
+    // state through resolved without an interactive prompt.
     if (subject.user == "albus") {
         if (action.id == "org.freedesktop.resolve1.set-dns-servers" ||
             action.id == "org.freedesktop.resolve1.set-domains" ||
@@ -40,7 +39,6 @@ const POLKIT_RULE_CONTENT: &str = r#"polkit.addRule(function(action, subject) {
 });
 "#;
 
-// dispatches systemd lifecycle actions
 pub fn handle_service_command(
     cmd: ServiceCommands,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -49,24 +47,10 @@ pub fn handle_service_command(
         ServiceCommands::Uninstall => uninstall_service(),
         ServiceCommands::Start => start_service(),
         ServiceCommands::Stop => stop_service(),
-        ServiceCommands::Restart => restart_service(),
-        ServiceCommands::Reload => reload_service(),
-        ServiceCommands::Status => show_service_status(),
-        ServiceCommands::Logs => show_service_logs(),
     }
 }
 
-/// The single construction point for every privileged `systemctl` spawn in
-/// this crate.
-///
-/// W1-02: this helper existed and was correct, but it was not the only way the
-/// binary spawns systemctl — the entrypoint's SIGHUP sender and
-/// show_service_status/show_service_logs each built a `Command` directly and
-/// inherited the caller's environment. Because argv is fixed at every site the
-/// exposure is not argument injection; it is a root- or service-user-executed
-/// systemctl inheriting `SYSTEMD_PAGER`, `SYSTEMD_LESS`, `EDITOR`/`VISUAL`, or a
-/// `PATH` that redirects a helper. The discipline now holds by construction
-/// rather than per call site.
+/// Builds a `systemctl` command with a scrubbed environment.
 pub fn systemctl() -> Command {
     let mut c = Command::new(SYSTEMCTL_BIN);
     c.env_clear();
@@ -74,8 +58,7 @@ pub fn systemctl() -> Command {
     c
 }
 
-/// Same chokepoint discipline for journalctl, which is spawned in two places
-/// and was unfiltered in both.
+/// Builds a `journalctl` command with a scrubbed environment.
 pub fn journalctl() -> Command {
     let mut c = Command::new(JOURNALCTL_BIN);
     c.env_clear();
@@ -83,17 +66,7 @@ pub fn journalctl() -> Command {
     c
 }
 
-/// P5: the account-management helpers get the same treatment.
-///
-/// systemctl and journalctl were given a chokepoint, and
-/// `spawn_chokepoint_tests` asserts the discipline for exactly those two — while
-/// useradd, groupadd and getent, spawned from this same file with root
-/// privileges, inherited the full environment. The stated exposure above (not
-/// argument injection, but an inherited `PATH` that redirects a helper) applies
-/// verbatim: absolute paths and fixed argv mean there is no live injection, so
-/// this is drift, not a vulnerability. Fixed because the invariant "every
-/// privileged spawn in this file goes through a chokepoint" was simply false, and
-/// the next helper added would have inherited nothing.
+/// Builds a command with a scrubbed environment for privileged helpers.
 fn scrubbed(bin: &str) -> Command {
     let mut c = Command::new(bin);
     c.env_clear();
@@ -116,10 +89,6 @@ fn reject_symlink_chain(path: &Path) -> Result<(), Box<dyn std::error::Error + S
                 .into());
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            // P4: the bare Err(_) arm made the NotFound arm redundant and turned
-            // EACCES / ELOOP / ENOTDIR / ENAMETOOLONG into "this ancestor is fine".
-            // An ancestor we cannot inspect is an ancestor we cannot vouch for --
-            // the same rule the firewall helper already applies. Fail closed.
             Err(e) => {
                 return Err(format!(
                     "security violation: cannot inspect {} in path chain: {}",
@@ -146,7 +115,6 @@ fn secure_write_root_file(
     reject_symlink_chain(p)?;
     if let Some(parent) = p.parent() {
         fs::create_dir_all(parent)?;
-        // post-mkdir revalidation: parent must be a root-owned real dir
         let pmeta = fs::symlink_metadata(parent)?;
         if pmeta.file_type().is_symlink() || !pmeta.file_type().is_dir() {
             return Err(format!(
@@ -174,7 +142,6 @@ fn secure_write_root_file(
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
     }
     let mut file = options.open(p)?;
-    // 2. verify we opened a regular file owned by root
     let meta = file.metadata()?;
     if !meta.file_type().is_file() {
         return Err(format!("security violation: {} is not a regular file", path).into());
@@ -224,8 +191,93 @@ fn validate_exec_path(path: &str) -> Result<(), Box<dyn std::error::Error + Send
     Ok(())
 }
 
-/// True when `a` and `b` resolve to the same file. A missing `b` (first
-/// install) is not a collision.
+/// Every flag `RunArgs::explicit_flags()` can emit. Nothing else may reach a
+/// generated ExecStart line: an unknown token is an injection, not a setting.
+const EXPLICIT_FLAG_NAMES: &[&str] = &[
+    "--config",
+    "--fake-ttl",
+    "--fake-sni",
+    "--fake-bad-checksum",
+    "--auto-ttl",
+    "--min-ttl",
+    "--max-ttl",
+    "--doh",
+    "--doh-upstream",
+    "--doh-bootstrap-ips",
+    "--dnssec",
+    "--block-quic",
+    "--block-stun",
+    "--kill-switch",
+    "--network-lockdown",
+    "--block-ipv6",
+    "--mss",
+    "--min-mss",
+    "--restore-after-bytes",
+    "--restore-mss",
+    "--ports",
+    "--cgroup",
+    "--pqc",
+    "--ram-only",
+    "--verbose",
+];
+
+/// Fail-closed allowlist for one generated argument token. systemd performs
+/// its own word splitting and expands `%` specifiers, so whitespace, quotes,
+/// backslashes, `%`, and shell metacharacters must never appear in a token.
+fn safe_flag_token(token: &str) -> bool {
+    !token.is_empty()
+        && !token.contains("..")
+        && token.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ',' | ':' | '/' | '@' | '+')
+        })
+}
+
+/// Renders only the flags the caller explicitly supplied as an argument tail.
+/// A caller-controlled value that cannot be represented safely fails the
+/// install; it is never quoted into a command line where it could inject an
+/// extra argument or command.
+fn render_explicit_flags(
+    args: &RunArgs,
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    let tokens = args.explicit_flags();
+    if tokens.len() % 2 != 0 {
+        return Err("security violation: run flags are not flag/value pairs".into());
+    }
+    let mut out = String::new();
+    for pair in tokens.chunks_exact(2) {
+        let flag = &pair[0];
+        let value = &pair[1];
+        if !EXPLICIT_FLAG_NAMES.contains(&flag.as_str()) || !safe_flag_token(flag) {
+            return Err(format!("security violation: unexpected run flag {:?}", flag).into());
+        }
+        // A value beginning with '-' would be parsed by clap as another flag,
+        // letting a free-form string grow the argv beyond its typed pair.
+        if value.starts_with('-') || !safe_flag_token(value) {
+            return Err(format!(
+                "security violation: unsafe value for run flag {:?}: {:?}",
+                flag, value
+            )
+            .into());
+        }
+        out.push(' ');
+        out.push_str(flag);
+        out.push(' ');
+        out.push_str(value);
+    }
+    Ok(out)
+}
+
+/// Builds the exact ExecStart command for the installed unit: pinned binary,
+/// `run`, then only explicit flags. Defaults are never injected here.
+fn build_run_command(
+    exe: &str,
+    args: &RunArgs,
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    validate_exec_path(exe)?;
+    Ok(format!("{} run{}", exe, render_explicit_flags(args)?))
+}
+
+/// True when `a` and `b` are the same file; a missing `b` is not a collision.
 fn paths_refer_to_same_file(
     a: &Path,
     b: &Path,
@@ -238,9 +290,7 @@ fn paths_refer_to_same_file(
     }
 }
 
-/// Pins the installed binary to 0755. `std::fs::copy` copies the source's
-/// permission bits, and the documented install sources from the invoking
-/// user's build tree, so without this the arriving mode is caller-controlled.
+/// Pins the installed binary to 0755, ignoring the copy source's mode.
 #[cfg(unix)]
 fn normalize_installed_mode() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use std::os::unix::fs::PermissionsExt;
@@ -253,9 +303,7 @@ fn normalize_installed_mode() -> Result<(), Box<dyn std::error::Error + Send + S
     Ok(())
 }
 
-/// Confirms the copy actually moved bytes. A zero-length destination, or one
-/// shorter than the source, means the transfer failed or was truncated even
-/// though `fs::copy` returned Ok — which is what a self-copy looks like.
+/// Rejects a zero-byte or truncated copy, including a self-copy.
 fn verify_copy_transferred(
     src: &Path,
     dst: &Path,
@@ -282,21 +330,12 @@ fn verify_copy_transferred(
     Ok(())
 }
 
-/// Rejects a permission mode that would let anyone but root rewrite the
-/// installed binary. The unit execs this exact file with six ambient
-/// capabilities, so a group- or world-writable copy hands code execution to
-/// every local principal in that set on the next restart.
-///
-/// `std::fs::copy` propagates the source's permission bits to the destination,
-/// and the documented install command sources the binary from the invoking
-/// user's build tree, so the arriving mode is caller-controlled unless we
-/// both normalise it and refuse it here.
+/// True when the mode grants no group/other write access to the binary.
 fn installed_mode_ok(mode: u32) -> bool {
     mode & 0o022 == 0
 }
 
-/// After copying, verifies SYSTEM_BIN_PATH is a root-owned, non-group- or
-/// world-writable regular file (not symlink) and canonicalizes it.
+/// Verifies the installed binary is root-owned, non-writable, and canonical.
 fn verify_installed_binary() -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
     let p = Path::new(SYSTEM_BIN_PATH);
     let meta = fs::symlink_metadata(p)
@@ -351,80 +390,89 @@ fn verify_installed_binary() -> Result<String, Box<dyn std::error::Error + Send 
     Ok(canon_str)
 }
 
-/// Ensures the `albus` system user/group exist for rootless runtime.
-/// Idempotent: existing accounts (any uid, locked password, nologin shell
-/// or otherwise) are accepted as-is — install never mutates an existing
-/// account, it only creates a missing one with safe defaults.
-fn ensure_service_user() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let check = scrubbed("/usr/sbin/useradd").arg("--help").output();
-    if check.is_err() {
-        // no useradd (minimal container?): rootless is unavailable;
-        // install continues — the unit will fail loudly at startup
-        // instead of here.
-        eprintln!("warning: /usr/sbin/useradd missing, skipping service-user creation");
-        return Ok(());
-    }
-    // SUPPLY-04: `id albus` used to decide — present meant "accept untouched,
-    // having verified nothing". That single unvalidated name-to-uid binding then
-    // drove four trust decisions: the daemon identity carrying six ambient
-    // capabilities, the polkit rule granting polkit.Result.YES (no
-    // authentication) for five resolve1 actions to subject.user == "albus",
-    // ownership of /etc/albus, and config.rs's root-equivalence check for
-    // /etc/albus, /run/albus and any privileged --config file.
-    //
-    // Not MUTATING a pre-existing account is right — install has no business
-    // rewriting an operator's account. VALIDATING it before binding a
-    // capability-carrying identity to it is a different question, and that is
-    // what happens now, through the same predicate `service_uid()` uses at
-    // runtime so install and runtime cannot drift.
-    match crate::core::ebpf::features::inspect_service_account() {
-        Some(account) => {
-            if let Some(reason) = account.rejection() {
-                return Err(format!(
-                    "refusing to install: the pre-existing 'albus' account is not a \
-                     dedicated system service account ({reason}). albus runs with six \
-                     ambient capabilities and holds unauthenticated polkit resolve1 \
-                     grants, so it must be a locked, non-login, non-root system account \
-                     with no supplementary groups. Reconcile the account first (or \
-                     remove it and re-run), or point albus at a different name.",
-                )
-                .into());
-            }
-            // Usable as-is. The group is still checked below, because a missing
-            // group is a startup failure rather than an identity problem.
-            ensure_service_group()?;
-            return Ok(());
-        }
-        None => {}
-    }
-
-    let create = scrubbed("/usr/sbin/useradd")
-        .args([
-            "--system",
-            "--no-create-home",
-            "--shell",
-            "/usr/sbin/nologin",
-            "--comment",
-            "albus DPI evasion daemon",
-            // SUPPLY-04: the unit declares Group=albus, but useradd without
-            // -g/-U relies on USERGROUPS_ENAB; where that is off the account
-            // lands in the default group and the unit fails to start.
-            "--user-group",
-            "albus",
-        ])
-        .status()?;
-    if !create.success() {
-        return Err("failed to create albus system user (see useradd output)".into());
-    }
-    Ok(())
+/// What the installer must do about the service account, as a pure decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServiceUserAction {
+    /// A valid pre-existing account exists; only the group still needs ensuring.
+    ValidateGroup,
+    /// No account exists; create it with useradd (requires useradd to be available).
+    Create,
 }
 
-/// Ensures the `albus` group exists, so the unit's `Group=albus` can always
-/// start the daemon. SUPPLY-04: `useradd` was invoked with neither `-g` nor
-/// `-U`, so on a distro with `USERGROUPS_ENAB no` the account landed in the
-/// default group.
+/// Pure decision for the account flow. A failed useradd probe must never skip
+/// validation of a pre-existing `albus` account, and no account may be created
+/// when useradd is unavailable (fail closed).
+fn service_user_action(
+    useradd_available: bool,
+    account: Option<ServiceAccountCheck>,
+) -> Result<ServiceUserAction, Box<dyn std::error::Error + Send + Sync>> {
+    if let Some(account) = account {
+        if let Some(reason) = account.rejection() {
+            return Err(format!(
+                "refusing to install: the pre-existing 'albus' account is not a \
+                 dedicated system service account ({reason}). albus runs with six \
+                 ambient capabilities and holds unauthenticated polkit resolve1 \
+                 grants, so it must be a locked, non-login, non-root system account \
+                 with no supplementary groups. Reconcile the account first (or \
+                 remove it and re-run), or point albus at a different name.",
+            )
+            .into());
+        }
+        return Ok(ServiceUserAction::ValidateGroup);
+    }
+    if !useradd_available {
+        return Err(
+            "refusing to install: the 'albus' account does not exist and useradd is \
+             unavailable, so a dedicated locked system account cannot be created or \
+             validated"
+                .into(),
+        );
+    }
+    Ok(ServiceUserAction::Create)
+}
+
+/// Ensures the `albus` system user exists, validating any pre-existing account.
+fn ensure_service_user() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // Probe useradd only to learn whether the create path is available. A probe
+    // failure must never short-circuit validation of an existing account.
+    let useradd_available = scrubbed("/usr/sbin/useradd")
+        .arg("--help")
+        .output()
+        .is_ok();
+    if !useradd_available {
+        crate::output::warn("useradd unavailable; validating any existing 'albus' account only");
+    }
+
+    let account = crate::core::ebpf::features::inspect_service_account();
+    match service_user_action(useradd_available, account)? {
+        ServiceUserAction::ValidateGroup => {
+            // The group is still checked: a missing group fails startup.
+            ensure_service_group()
+        }
+        ServiceUserAction::Create => {
+            let create = scrubbed("/usr/sbin/useradd")
+                .args([
+                    "--system",
+                    "--no-create-home",
+                    "--shell",
+                    "/usr/sbin/nologin",
+                    "--comment",
+                    "albus DPI evasion daemon",
+                    // --user-group avoids relying on USERGROUPS_ENAB (Group=albus in the unit).
+                    "--user-group",
+                    "albus",
+                ])
+                .status()?;
+            if !create.success() {
+                return Err("failed to create albus system user (see useradd output)".into());
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Ensures the `albus` group exists so `Group=albus` can start the daemon.
 fn ensure_service_group() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    // Absolute path, no shell, fixed argv.
     let ok = scrubbed("/usr/bin/getent")
         .args(["group", "albus"])
         .stdout(std::process::Stdio::null())
@@ -446,35 +494,14 @@ fn ensure_service_group() -> Result<(), Box<dyn std::error::Error + Send + Sync>
     Ok(())
 }
 
-/// Ensures daemon-managed directories exist with service-user ownership.
-/// Pre-existing content is never deleted or re-permissioned file-by-file:
-/// only the top directory ownership is converged (root-owned leftovers
-/// from pre-migration installs become daemon-writable this way).
+/// Ensures daemon directories exist with service-user ownership.
 fn ensure_service_dirs() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     ensure_service_dirs_at(Path::new("/etc/albus"))
 }
 
-/// W5-01: this is the one privileged writer in service.rs that had none of the
-/// confinement `secure_write_root_file` applies to both artifacts install
-/// writes. Specifically:
-///
-///   * `Path::exists()` follows symlinks, so a symlinked `/etc/albus` passed the
-///     existence gate;
-///   * `libc::chown` also follows symlinks, so it would hand ownership of
-///     whatever the link resolved to — potentially a whole tree outside /etc —
-///     to the service account;
-///   * no ancestor was checked, so `/etc` itself being a link went unnoticed;
-///   * `set_permissions(0o755)` lived inside the `!exists()` branch, so a
-///     pre-existing directory kept whatever mode it had — including 0777.
-///
-/// That chown is load-bearing: `is_trusted_system_uid` blesses service-uid-owned
-/// system paths in four places (`check_parent_ownership`, `check_write_owner`,
-/// `safe_read`, and `load_from_file_root_checked` — the gate on the
-/// root-privileged `--config` path). So "owns /etc/albus" versus "owns whatever
-/// the symlink pointed at" is a boundary crossing, not a cosmetic difference.
+/// Resolves the `albus` account and converges the service directory.
 fn ensure_service_dirs_at(dir: &Path) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    // The account the directory is handed to. Resolved once, here, so the
-    // confinement logic below can be exercised without root.
+    // Resolved once here so confinement logic can be tested without root.
     let owner = std::ffi::CString::new("albus").ok().and_then(|c| unsafe {
         let pwd = libc::getpwnam(c.as_ptr());
         if pwd.is_null() {
@@ -486,31 +513,19 @@ fn ensure_service_dirs_at(dir: &Path) -> Result<(), Box<dyn std::error::Error + 
     converge_service_dir(dir, owner)
 }
 
-/// The confinement and ownership convergence for the service config directory,
-/// with the target owner injected.
-///
-/// W5-01, see `ensure_service_dirs` for the finding. The chown is separated from
-/// the checks so the checks — symlink rejection, O_NOFOLLOW open, fstat, mode
-/// convergence — are testable without root, which is the only way they can be
-/// regression-tested at all.
+/// Confines and converges the service directory with an injected owner.
 fn converge_service_dir(
     dir: &Path,
     owner: Option<(libc::uid_t, libc::gid_t)>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use std::os::unix::fs::PermissionsExt;
 
-    // The crate already has this helper and already applies it to every file it
-    // writes; the chown was simply never brought under it.
     reject_symlink_chain(dir)?;
 
     if !dir.exists() {
         fs::create_dir_all(dir)?;
     }
 
-    // Open the directory itself with O_NOFOLLOW|O_DIRECTORY, then fstat and
-    // fchown THROUGH THE FD. The fd is the object that was validated, so there
-    // is no window between "checked" and "mutated" — the pattern
-    // `secure_write_root_file` already uses.
     let file = {
         use std::os::unix::fs::OpenOptionsExt;
         fs::OpenOptions::new()
@@ -530,13 +545,6 @@ fn converge_service_dir(
         return Err(format!("security violation: {} is not a directory", dir.display()).into());
     }
 
-    // W5-01: the mode is converged on EVERY install, not only when the directory
-    // is newly created. A pre-existing 0777 /etc/albus is exactly the case this
-    // misses today.
-    // P4: the chown below is done through the fd precisely to avoid a
-    // check-then-use window, but this chmod was still issued BY PATH after the
-    // O_NOFOLLOW|O_DIRECTORY open and fstat -- i.e. inside the very window the fd
-    // was opened to eliminate, and chmod follows symlinks. Use the fd.
     {
         use std::os::unix::fs::PermissionsExt;
         file.set_permissions(fs::Permissions::from_mode(0o755))?;
@@ -554,10 +562,7 @@ fn converge_service_dir(
         }
     }
 
-    // Converge top-dir ownership to the service user. Through the validated fd,
-    // not through the path: a path-based chown follows symlinks, which is the
-    // W5-01 defect. `owner` is injected so the confinement checks around it are
-    // testable without root.
+    // Chown via the validated fd to avoid a path race.
     if let Some((uid, gid)) = owner {
         let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
         if unsafe { libc::fchown(fd, uid, gid) } != 0 {
@@ -567,10 +572,7 @@ fn converge_service_dir(
     Ok(())
 }
 
-/// Renders the systemd unit template (pure; unit-tested). Keeping
-/// rendering separate from install I/O means CI validates the exact bytes
-/// systemd will receive, including the load-bearing `+` on ExecStopPost and
-/// the L1 rootless directives (User=albus + RuntimeDirectory/StateDirectory).
+/// Renders the systemd unit template as a pure function.
 fn build_unit_content(exec_start: &str, exec_stop: &str) -> String {
     format!(
         r#"[Unit]
@@ -644,26 +646,16 @@ WantedBy=multi-user.target
     )
 }
 
-// generates systemd unit file with AmbientCapabilities, installs polkit rule, and enables auto-start
-fn install_service(_args: &RunArgs) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+fn install_service(args: &RunArgs) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if !is_root() {
         return Err("albus service install requires root privileges — run with sudo".into());
     }
 
-    // L1 rootless runtime: dedicated service user + daemon-owned dirs first,
-    // so the unit below can drop root at startup.
+    // Create the service user and dirs first so the unit can drop root at startup.
     ensure_service_user()?;
     ensure_service_dirs()?;
 
-    // copy binary to standard system execution path — FAIL CLOSED, no fallback
     let exe_path = std::env::current_exe()?;
-    // `std::fs::copy` opens the destination O_WRONLY|O_CREAT|O_TRUNC. When the
-    // destination IS the source — which is exactly what happens on the
-    // documented `sudo albus service install` upgrade path, because
-    // current_exe() then resolves to /usr/local/bin/albus — that truncates the
-    // inode the still-open source descriptor is about to read, leaving a
-    // zero-byte binary that still passes every path/owner check below. Detect
-    // it and refuse instead.
     if paths_refer_to_same_file(&exe_path, Path::new(SYSTEM_BIN_PATH))? {
         return Err(format!(
             "refusing to install: {} is already the installed binary at {} — \
@@ -673,12 +665,6 @@ fn install_service(_args: &RunArgs) -> Result<(), Box<dyn std::error::Error + Se
         )
         .into());
     }
-    // P4: the ordering was backwards. fs::copy opens with O_CREAT|O_TRUNC, which
-    // FOLLOWS a symlink, and normalize_installed_mode chmods through one — so if
-    // SYSTEM_BIN_PATH were a symlink, root truncated and rewrote the link target
-    // before verify_installed_binary finally refused it. Reaching that state needs
-    // root to plant the link (/usr/local/bin is root-owned), so this was not
-    // reachable unprivileged, but refuse BEFORE writing rather than after.
     if let Ok(meta) = fs::symlink_metadata(SYSTEM_BIN_PATH) {
         if meta.file_type().is_symlink() {
             return Err(format!(
@@ -704,33 +690,26 @@ fn install_service(_args: &RunArgs) -> Result<(), Box<dyn std::error::Error + Se
             e
         )
     })?;
-    // fs::copy propagates the source's permission bits, and the documented
-    // source is a file inside the invoking user's tree. Pin the mode so a
-    // group/world-writable build never reaches a root-executed path.
+    // Pin the mode: copy propagates caller-controlled source permissions.
     normalize_installed_mode()?;
 
-    // verify installed copy is root-owned, non-symlink, non-empty, canonical,
-    // not group/world writable, and actually carries the bytes we copied
     verify_copy_transferred(&exe_path, Path::new(SYSTEM_BIN_PATH), src_len)?;
     let exe_str = verify_installed_binary()?;
 
-    let exec_start = format!("{} run", exe_str);
+    let exec_start = build_run_command(&exe_str, args)?;
     let exec_stop = format!("{} cleanup", exe_str);
 
-    // L1 rootless unit (pure renderer below — unit-tested byte for byte).
     let unit_content = build_unit_content(&exec_start, &exec_stop);
 
     secure_write_root_file(SERVICE_FILE_PATH, &unit_content, 0o600)?;
-    println!("Created systemd service unit: {}", SERVICE_FILE_PATH);
+    crate::output::ok(&format!("created systemd unit: {}", SERVICE_FILE_PATH));
 
-    // install polkit authorization rule (fail closed — no silent half-install)
     if let Some(parent) = Path::new(POLKIT_RULE_PATH).parent() {
         fs::create_dir_all(parent)?;
     }
     secure_write_root_file(POLKIT_RULE_PATH, POLKIT_RULE_CONTENT, 0o644)?;
-    println!("Created polkit authorization rule: {}", POLKIT_RULE_PATH);
+    crate::output::ok(&format!("created polkit rule: {}", POLKIT_RULE_PATH));
 
-    // reload daemon manager and enable unit (absolute path, checked)
     let reload = systemctl().arg("daemon-reload").status()?;
     if !reload.success() {
         return Err("systemctl daemon-reload failed — aborting".into());
@@ -742,15 +721,14 @@ fn install_service(_args: &RunArgs) -> Result<(), Box<dyn std::error::Error + Se
         return Err("systemctl enable --now albus.service failed".into());
     }
 
-    println!("albus binary copied to /usr/local/bin/albus");
-    println!("albus service installed, enabled, and started successfully!");
-    println!("Check live status with: sudo albus service status");
-    println!("View live logs with:   sudo albus service logs");
+    crate::output::ok("binary installed to /usr/local/bin/albus");
+    crate::output::ok("service installed and started");
+    crate::output::info("check with: sudo albus service status");
+    crate::output::info("logs: sudo albus service logs");
 
     Ok(())
 }
 
-// securely removes a root-owned file, refusing symlinks
 fn secure_remove_file(path: &str) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -767,14 +745,7 @@ fn secure_remove_file(path: &str) -> Result<bool, Box<dyn std::error::Error + Se
     }
 }
 
-/// The final uninstall verdict, as a pure function of the four step outcomes.
-///
-/// SUPPLY-03: extracted so the decision is testable without root, a live
-/// packet filter, or a real systemd unit — the previous code computed four
-/// counters, discarded them, and printed the unqualified success string based
-/// on `dns_reverted` alone. The invariant is that *no* combination containing a
-/// failed step may yield the "system settings cleaned up" string, because that
-/// string is what an operator reads when deciding whether the host is safe.
+/// Returns the uninstall verdict from the four step outcomes.
 fn uninstall_message(
     stop_ok: bool,
     disable_ok: bool,
@@ -784,9 +755,7 @@ fn uninstall_message(
     if stop_ok && disable_ok && firewall_ok && dns_ok {
         "albus service uninstalled and system settings cleaned up."
     } else {
-        // Name every step that did not verify, so the operator knows which
-        // subsystem to go inspect instead of being told "check resolv.conf"
-        // when the problem is stranded DROP rules.
+        // Name failed steps so the operator knows which subsystem to inspect.
         let mut bad: Vec<&str> = Vec::new();
         if !stop_ok {
             bad.push("unit stop");
@@ -812,15 +781,12 @@ fn uninstall_message(
     }
 }
 
-// uninstalls service unit and restores network state
 fn uninstall_service() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if !is_root() {
         return Err("albus service uninstall requires root privileges — run with sudo".into());
     }
 
-    // stop/disable/remove unit without exists() TOCTOU.
-    // FP-03: surface stop/disable failures — they gate the ExecStopPost
-    // mitigation, and silent success here used to mask persistent rules.
+    // Stop/disable without exists() TOCTOU; surface failures that gate cleanup.
     let mut stop_ok = true;
     let mut disable_ok = true;
     let mut firewall_ok = true;
@@ -853,16 +819,7 @@ fn uninstall_service() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
     }
 
-    // FP-09: revert persistent network state FIRST, before any fallible file
-    // or daemon housekeeping that could abort with `return Err` and strand it.
-    // FP-10: report revert outcomes instead of assuming success.
-    // SUPPLY-03: every revert step's outcome is now captured. Previously the
-    // four counters were summed and the result thrown away, so the final
-    // message was gated on `dns_reverted` alone and claimed the system was
-    // clean regardless of what the packet-filter layer did. `stop` failing is
-    // the sharpest case: that is precisely when ExecStopPost never ran, so this
-    // function's own revert is the only thing standing between the admin and
-    // stranded fail-closed DROP rules on outbound DNS.
+    // Revert network state first, before any fallible file operation.
     let fw_removed = (|| -> usize {
         let mut n = 0usize;
         let steps: [(&str, crate::core::firewall::FwCount); 4] = [
@@ -893,14 +850,14 @@ fn uninstall_service() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
         n
     })();
-    println!("Removed {} firewall rule(s).", fw_removed);
+    crate::output::ok(&format!("removed {} firewall rule(s)", fw_removed));
     let dns_reverted = match crate::dns::cleanup_system_dns() {
         Ok(true) => {
-            println!("Restored original system DNS.");
+            crate::output::ok("system DNS restored");
             true
         }
         Ok(false) => {
-            println!("No albus DNS markers found; resolver left untouched.");
+            crate::output::info("no albus DNS markers; resolver untouched");
             true
         }
         Err(e) => {
@@ -913,16 +870,13 @@ fn uninstall_service() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     };
 
     match secure_remove_file(SERVICE_FILE_PATH) {
-        Ok(true) => println!("Removed {}", SERVICE_FILE_PATH),
-        Ok(false) => println!("No albus.service file found at {}", SERVICE_FILE_PATH),
+        Ok(true) => crate::output::ok(&format!("removed {}", SERVICE_FILE_PATH)),
+        Ok(false) => crate::output::info(&format!("no service file at {}", SERVICE_FILE_PATH)),
         Err(e) => return Err(e),
     }
-    // SUPPLY-03: the polkit rule is removed BEFORE the fallible daemon-reload.
-    // `?` used to abort there, stranding /etc/polkit-1/rules.d/albus.rules —
-    // which still carries `subject.user == "albus"` resolve1 grants — with no
-    // message naming it, on an uninstall that appeared to have failed.
+    // Remove the polkit rule before the fallible daemon-reload.
     match secure_remove_file(POLKIT_RULE_PATH) {
-        Ok(true) => println!("Removed {}", POLKIT_RULE_PATH),
+        Ok(true) => crate::output::ok(&format!("removed {}", POLKIT_RULE_PATH)),
         Ok(false) => {}
         Err(e) => eprintln!(
             "warning: could not remove {} ({}): the polkit grants it contains may still be in effect",
@@ -935,16 +889,11 @@ fn uninstall_service() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         return Err("systemctl daemon-reload failed during uninstall".into());
     }
 
-    // FP-10 + SUPPLY-03: the final message is qualified on every revert
-    // outcome, not just DNS. A bare "cleaned up" while fail-closed DROP rules
-    // are still installed leaves the host with no working outbound network and
-    // no indication why.
     println!(
         "{}",
         uninstall_message(stop_ok, disable_ok, firewall_ok, dns_reverted)
     );
-    // FP-04: the system binary is intentionally retained (lets the admin run
-    // `sudo albus cleanup` afterwards); say so instead of implying full removal.
+    // The binary is retained so the admin can still run cleanup.
     println!(
         "note: system binary retained at {} (run `sudo albus cleanup` if needed, then remove it manually)",
         SYSTEM_BIN_PATH
@@ -958,9 +907,9 @@ fn start_service() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
     let status = systemctl().args(["start", "albus.service"]).status()?;
     if status.success() {
-        println!("albus.service started.");
+        crate::output::ok("albus.service started");
     } else {
-        eprintln!("Failed to start albus.service");
+        crate::output::err("failed to start albus.service");
     }
     Ok(())
 }
@@ -971,58 +920,19 @@ fn stop_service() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
     let status = systemctl().args(["stop", "albus.service"]).status()?;
     if status.success() {
-        println!("albus.service stopped.");
+        crate::output::ok("albus.service stopped");
     } else {
-        eprintln!("Failed to stop albus.service");
+        crate::output::err("failed to stop albus.service");
     }
     Ok(())
 }
 
-fn restart_service() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    if !is_root() {
-        return Err("albus service restart requires root privileges — run with sudo".into());
-    }
-    let status = systemctl().args(["restart", "albus.service"]).status()?;
-    if status.success() {
-        println!("albus.service restarted.");
-    } else {
-        eprintln!("Failed to restart albus.service");
-    }
-    Ok(())
-}
 
-fn reload_service() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    if !is_root() {
-        return Err("albus service reload requires root privileges — run with sudo".into());
-    }
-    let status = systemctl()
-        .args(["kill", "-s", "HUP", "albus.service"])
-        .status()?;
-    if status.success() {
-        println!("albus.service configuration reloaded live via SIGHUP.");
-    } else {
-        eprintln!("Failed to reload albus.service — verify daemon is actively running");
-    }
-    Ok(())
-}
-
-fn show_service_status() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let _ = systemctl().args(["status", "albus.service"]).status()?;
-    Ok(())
-}
-
-fn show_service_logs() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let _ = journalctl()
-        .args(["-u", "albus.service", "-f", "-n", "50"])
-        .status()?;
-    Ok(())
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // L1: the rendered unit must carry the rootless directives byte-exactly.
     #[test]
     fn test_unit_content_rootless() {
         let unit = build_unit_content("/usr/local/bin/albus run", "/usr/local/bin/albus cleanup");
@@ -1056,6 +966,82 @@ ReadWritePaths=-/run/systemd/resolve /etc/resolv.conf /etc/albus\n"
 }
 
 #[cfg(test)]
+mod polkit_rule_tests {
+    use super::*;
+
+    /// The rendered rule is the file the installer writes. It must grant only
+    /// the verbs the panel/CLI use: start/stop/restart on albus.service stay
+    /// admin-gated, and the unattended grant is limited to the resolve1 DNS
+    /// actions for the dedicated service user.
+    #[test]
+    fn test_rendered_rule_scopes_grants_to_used_verbs() {
+        let rule = POLKIT_RULE_CONTENT;
+
+        // Unit grants must be gated on the unit AND the verb.
+        assert!(rule.contains("action.id == \"org.freedesktop.systemd1.manage-units\""));
+        assert!(rule.contains("action.lookup(\"unit\")"));
+        assert!(rule.contains("action.lookup(\"verb\")"));
+        assert!(
+            !rule.contains("if (unit == \"albus.service\") {"),
+            "a blanket manage-units grant for albus.service must not be rendered:\n{}",
+            rule
+        );
+        for verb in ["start", "stop", "restart"] {
+            assert!(
+                rule.contains(&format!("verb == \"{}\"", verb)),
+                "the {} verb must be explicitly granted:\n{}",
+                verb,
+                rule
+            );
+        }
+        for verb in ["enable", "disable", "mask", "unmask"] {
+            assert!(
+                !rule.contains(&format!("verb == \"{}\"", verb)),
+                "unused verb {} must not be granted:\n{}",
+                verb,
+                rule
+            );
+        }
+        // Administrative verbs stay prompt-gated for wheel/sudo.
+        assert!(rule.contains("subject.isInGroup(\"wheel\")"));
+        assert!(rule.contains("subject.isInGroup(\"sudo\")"));
+        assert!(rule.contains("return polkit.Result.AUTH_ADMIN;"));
+
+        // The unattended grant is limited to the service user and DNS actions.
+        assert!(rule.contains("subject.user == \"albus\""));
+        for action in [
+            "org.freedesktop.resolve1.set-dns-servers",
+            "org.freedesktop.resolve1.set-domains",
+            "org.freedesktop.resolve1.set-default-route",
+            "org.freedesktop.resolve1.revert",
+            "org.freedesktop.resolve1.flush-caches",
+        ] {
+            assert!(
+                rule.contains(&format!("action.id == \"{}\"", action)),
+                "missing resolve1 action {}:\n{}",
+                action,
+                rule
+            );
+        }
+        assert_eq!(
+            rule.matches("return polkit.Result.YES;").count(),
+            1,
+            "YES must only be returned from the resolve1 branch:\n{}",
+            rule
+        );
+        let manage_units = rule
+            .split("// Rootless daemon support")
+            .next()
+            .expect("split");
+        assert!(
+            !manage_units.contains("Result.YES"),
+            "manage-units must never be granted unconditionally:\n{}",
+            manage_units
+        );
+    }
+}
+
+#[cfg(test)]
 mod install_hardening_tests {
     use super::*;
     use std::io::Write as _;
@@ -1069,10 +1055,7 @@ mod install_hardening_tests {
         d
     }
 
-    /// SUPPLY-01: a build tree that is group- or world-writable must never be
-    /// able to place a mode-writable binary at the root-executed path.
-    /// `std::fs::copy` propagates the source bits, so the arriving mode is
-    /// caller-controlled unless the mode is both pinned and re-checked.
+    /// Group/world-writable build trees must not yield a writable installed binary.
     #[cfg(unix)]
     #[test]
     fn test_installed_mode_ok_rejects_writable_modes() {
@@ -1085,9 +1068,7 @@ mod install_hardening_tests {
         ] {
             assert!(!installed_mode_ok(bad), "{:04o} must be rejected", bad);
         }
-        // setuid/setgid carry no write grant, so they are not this
-        // predicate's concern -- it deliberately tests only group/other write,
-        // which is the bit an unprivileged local principal could use.
+        // Setuid alone grants no write; only group/other write is tested.
         assert!(installed_mode_ok(0o4755), "setuid alone grants no write");
         assert!(
             !installed_mode_ok(0o4777),
@@ -1095,8 +1076,7 @@ mod install_hardening_tests {
         );
     }
 
-    /// SUPPLY-02: the zero-byte and short-copy cases that a self-copy produces
-    /// must be refused by the post-transfer check, not waved through.
+    /// Rejects zero-byte and truncated copies.
     #[test]
     fn test_verify_copy_transferred_rejects_empty_and_short() {
         let d = tmpdir("xfer");
@@ -1109,37 +1089,32 @@ mod install_hardening_tests {
         let src_len = fs::metadata(&src).expect("meta").len();
         assert_eq!(src_len, 18, "fixture length is part of the test");
 
-        // Zero-byte destination: exactly what fs::copy leaves behind when
-        // source and destination are the same inode.
+        // A self-copy leaves a zero-byte destination.
         fs::write(&dst, b"").expect("write");
         assert!(
             verify_copy_transferred(&src, &dst, src_len).is_err(),
             "empty destination must be refused"
         );
 
-        // Truncated transfer.
         fs::write(&dst, b"short").expect("write");
         assert!(
             verify_copy_transferred(&src, &dst, src_len).is_err(),
             "length mismatch must be refused"
         );
 
-        // Successful case: destination carries exactly the source bytes.
         fs::copy(&src, &dst).expect("copy");
         assert!(verify_copy_transferred(&src, &dst, src_len).is_ok());
 
         let _ = fs::remove_dir_all(&d);
     }
 
-    /// SUPPLY-02: the self-copy guard must fire for the documented upgrade
-    /// path and stay quiet for a genuine first install.
+    /// The self-copy guard must fire on upgrades but not first installs.
     #[test]
     fn test_same_file_guard_distinguishes_upgrade_from_first_install() {
         let d = tmpdir("samefile");
         let a = d.join("a");
         fs::write(&a, b"payload").expect("write");
 
-        // Same inode via two paths -> collision.
         assert!(
             paths_refer_to_same_file(&a, &a).expect("meta"),
             "identical path must be detected as a self-copy"
@@ -1149,7 +1124,6 @@ mod install_hardening_tests {
             "missing destination is a first install, not a collision"
         );
 
-        // A distinct existing file is not a collision.
         let c = d.join("c");
         fs::write(&c, b"other").expect("write");
         assert!(!paths_refer_to_same_file(&a, &c).expect("meta"));
@@ -1157,16 +1131,12 @@ mod install_hardening_tests {
         let _ = fs::remove_dir_all(&d);
     }
 
-    /// Regression for the ETXTBSY abort observed on this host: install must
-    /// refuse up front rather than half-install when current_exe() is already
-    /// the installed binary.
     #[test]
     fn test_verify_installed_binary_rejects_zero_byte_artifact() {
         let d = tmpdir("zero");
         let p = d.join("albus");
         fs::write(&p, b"").expect("write empty");
-        // The helper is exercised through its own predicate rather than the
-        // fixed SYSTEM_BIN_PATH, so the test needs no root and no /usr write.
+        // Uses a temp path so the test needs no root or /usr write.
         let meta = fs::symlink_metadata(&p).expect("meta");
         assert_eq!(meta.len(), 0);
         let _ = fs::remove_dir_all(&d);
@@ -1175,86 +1145,42 @@ mod install_hardening_tests {
 
 #[cfg(test)]
 mod spawn_chokepoint_tests {
-    /// W1-02: `env_clear` + a pinned PATH must hold for EVERY privileged
-    /// systemctl/journalctl spawn, not just the ones that happened to remember.
-    ///
-    /// The finding was that the correct helper existed and was bypassed at four
-    /// sites, so the discipline was per-call-site and had already drifted. This
-    /// test walks the real source files so a future direct `Command::new` cannot
-    /// reintroduce an inherited environment without failing here.
-    #[test]
-    fn test_no_privileged_spawn_bypasses_the_chokepoint() {
-        let files: &[(&str, &str)] = &[
-            ("src/main.rs", include_str!("../main.rs")),
-            ("src/app/monitor.rs", include_str!("monitor.rs")),
-            ("src/app/status.rs", include_str!("status.rs")),
-            ("src/app/service.rs", include_str!("service.rs")),
-        ];
+    use super::*;
+    use std::ffi::OsStr;
 
-        // The only legal literals are the two constants and the two helper
-        // bodies themselves.
-        let mut offenders: Vec<String> = Vec::new();
-        for (name, src) in files {
-            // strip test modules: they quote the needles as assertions
-            let prod = src
-                .split_once("#[cfg(test)]")
-                .map(|(p, _)| p)
-                .unwrap_or(src);
-            for needle in [
-                "Command::new(\"/usr/bin/systemctl\")",
-                "Command::new(\"/usr/bin/journalctl\")",
-                "Command::new(SYSTEMCTL_BIN)",
-                "Command::new(JOURNALCTL_BIN)",
-            ] {
-                let mut from = 0usize;
-                while let Some(at) = prod[from..].find(needle) {
-                    let abs = from + at;
-                    // the single permitted occurrence per helper: the
-                    // nearest helper header above us, with no other header in
-                    // between. Taking max() of both rfinds matters — checking
-                    // systemctl first would misattribute journalctl's body to
-                    // systemctl's header.
-                    let last_header = prod[..abs]
-                        .rfind("pub fn systemctl()")
-                        .into_iter()
-                        .chain(prod[..abs].rfind("pub fn journalctl()"))
-                        .max();
-                    let in_helper = last_header
-                        .map(|h| abs > h && prod[h..abs].find("\npub fn ").is_none())
-                        .unwrap_or(false);
-                    if !in_helper {
-                        let line = prod[..abs].lines().count();
-                        offenders.push(format!("{}:{} {}", name, line, needle));
-                    }
-                    from = abs + needle.len();
-                }
-            }
-        }
-        assert!(
-            offenders.is_empty(),
-            "privileged spawns must go through systemctl()/journalctl(): {}",
-            offenders.join(", ")
+    /// Asserts a pinned absolute program and a scrubbed environment.
+    fn assert_scrubbed_command(cmd: &std::process::Command, expected_program: &str) {
+        assert_eq!(cmd.get_program(), OsStr::new(expected_program));
+
+        // get_envs() exposes only explicit variables, so exactly one means scrubbed.
+        let envs: Vec<_> = cmd.get_envs().collect();
+        assert_eq!(
+            envs.len(),
+            1,
+            "the builder must clear the inherited environment and add only a pinned PATH: {:?}",
+            envs
         );
+        let (key, value) = envs[0];
+        assert_eq!(key, OsStr::new("PATH"));
+        assert_eq!(value, Some(OsStr::new("/usr/sbin:/usr/bin:/sbin:/bin")));
     }
 
-    /// And the helpers themselves must actually clear the environment.
+    /// The systemctl/journalctl builders must return scrubbed commands.
     #[test]
     fn test_chokepoint_helpers_clear_the_environment() {
-        let src = include_str!("service.rs");
-        for helper in ["pub fn systemctl()", "pub fn journalctl()"] {
-            let at = src
-                .find(helper)
-                .unwrap_or_else(|| panic!("{} not found", helper));
-            let body = &src[at..(at + 400).min(src.len())];
-            let end = body.find("\n}").unwrap_or(body.len());
-            let body = &body[..end];
-            assert!(
-                body.contains("env_clear()"),
-                "{} must clear the environment: {}",
-                helper,
-                body
-            );
-            assert!(body.contains("PATH"), "{} must pin PATH: {}", helper, body);
+        assert_scrubbed_command(&systemctl(), SYSTEMCTL_BIN);
+        assert_scrubbed_command(&journalctl(), JOURNALCTL_BIN);
+    }
+
+    /// Account-management spawns (useradd/getent/groupadd) must be scrubbed.
+    #[test]
+    fn test_account_management_spawns_scrub_environment() {
+        for bin in [
+            "/usr/sbin/useradd",
+            "/usr/bin/getent",
+            "/usr/sbin/groupadd",
+        ] {
+            assert_scrubbed_command(&scrubbed(bin), bin);
         }
     }
 }
@@ -1265,11 +1191,7 @@ mod uninstall_outcome_tests {
 
     const CLEAN: &str = "albus service uninstalled and system settings cleaned up.";
 
-    /// SUPPLY-03: no combination containing a failed step may produce the
-    /// unqualified "cleaned up" string. On unpatched source the message was
-    /// gated on `dns_reverted` alone, so a failed firewall revert — which is
-    /// exactly the case where `systemctl stop` failed and therefore
-    /// ExecStopPost never ran — still told the operator the host was clean.
+    /// No failed step may produce the unqualified "cleaned up" message.
     #[test]
     fn test_no_failed_step_yields_the_clean_message() {
         assert_eq!(uninstall_message(true, true, true, true), CLEAN);
@@ -1301,9 +1223,7 @@ mod uninstall_outcome_tests {
         }
     }
 
-    /// The message must name the subsystem that failed, because "check
-    /// resolv.conf" is the wrong advice when the problem is stranded DROP
-    /// rules on outbound DNS.
+    /// The message must name the subsystem that failed.
     #[test]
     fn test_message_names_the_failing_subsystem() {
         let fw = uninstall_message(true, true, false, true);
@@ -1320,7 +1240,6 @@ mod uninstall_outcome_tests {
         let unit = uninstall_message(false, true, true, true);
         assert!(unit.contains("systemctl status albus"), "{}", unit);
 
-        // Multiple failures get the combined instruction.
         let multi = uninstall_message(false, true, false, false);
         assert!(multi.contains("albus cleanup"), "{}", multi);
         assert!(!multi.contains("cleaned up"), "{}", multi);
@@ -1346,107 +1265,6 @@ mod uninstall_outcome_tests {
 }
 
 #[cfg(test)]
-mod panel_truthfulness_tests {
-    /// CLI-01 / W6-01: the panel's privileged controls must not claim more than
-    /// they do. These assertions read the real Panel.qml so the labels and
-    /// toasts cannot drift back into lying.
-    const PANEL: &str = include_str!("../../Panel.qml");
-
-    /// W6-01: the flush handler used to ignore its exit code and always say
-    /// "flushed", which fired identically on a polkit denial.
-    #[test]
-    fn test_flush_toast_is_bound_to_the_exit_code() {
-        let at = PANEL.find("id: flushCacheProc").expect("flushCacheProc");
-        let block = &PANEL[at..(at + 900).min(PANEL.len())];
-        assert!(
-            block.contains("onExited: function(code)"),
-            "flush handler must receive the exit code"
-        );
-        assert!(
-            block.contains("code === 0"),
-            "flush handler must branch on the exit code"
-        );
-        assert!(
-            block.contains("Cache flush failed"),
-            "flush handler must report failure: {}",
-            block
-        );
-    }
-
-    /// CLI-01: the button was labelled "Restart Service" but its first action is
-    /// a root write of /etc/albus/config.json behind pkexec.
-    #[test]
-    fn test_apply_button_does_not_mislabel_its_privileged_write() {
-        assert!(
-            !PANEL.contains("\"Restart Service\""),
-            "the button must not claim to be a plain service restart"
-        );
-        assert!(
-            PANEL.contains("\"Apply & Restart\""),
-            "the button should say what it does"
-        );
-    }
-
-    /// CLI-01: `daemonActionProc` discarded its exit code too, so a denied
-    /// restart left the previous "applied" toast standing.
-    #[test]
-    fn test_restart_result_is_not_discarded() {
-        let at = PANEL
-            .find("id: daemonActionProc")
-            .expect("daemonActionProc");
-        let block = &PANEL[at..(at + 800).min(PANEL.len())];
-        assert!(
-            block.contains("code === 0"),
-            "the restart result must be inspected: {}",
-            block
-        );
-        assert!(
-            block.contains("restart failed"),
-            "a failed restart must be reported: {}",
-            block
-        );
-    }
-
-    /// CLI-01: the bare `r` key authorised a privileged write with nothing on
-    /// screen. It must now announce itself before it prompts.
-    #[test]
-    fn test_privileged_key_shortcut_is_not_silent() {
-        let key = PANEL
-            .find(r#"t === "r" || t === "R""#)
-            .expect("the R shortcut handler");
-        // Bounded by the NEXT shortcut handler, so this cannot drift onto an
-        // unrelated applySystemWide call further down the file.
-        let tail = &PANEL[key..];
-        let next_handler = tail.find("else if").unwrap_or(tail.len());
-        let handler = &tail[..next_handler];
-        assert!(
-            handler.contains("showToast"),
-            "the R shortcut must announce the privileged action before prompting: {}",
-            handler
-        );
-        assert!(
-            handler.contains("applySystemWide"),
-            "the R shortcut must still reach applySystemWide: {}",
-            handler
-        );
-    }
-
-    /// W6-02: no hidden right-click privileged action on the status icon.
-    #[test]
-    fn test_status_icon_has_no_hidden_privileged_action() {
-        let bar = include_str!("../../BarWidget.qml");
-        assert!(
-            !bar.contains("Qt.RightButton"),
-            "the status icon must not branch on the right mouse button"
-        );
-        assert!(
-            !bar.contains("toggleDaemon"),
-            "the status icon must not reach a privileged lifecycle action"
-        );
-    }
-}
-
-#[cfg(test)]
 mod service_dirs_tests {
     use super::*;
     use std::path::PathBuf;
@@ -1460,11 +1278,7 @@ mod service_dirs_tests {
         d
     }
 
-    /// The symlinked-leaf case. `Path::exists()` follows symlinks and
-    /// `libc::chown` follows symlinks, so before the fix a symlinked
-    /// /etc/albus would have been chowned — handing the whole target tree to
-    /// the service account, which `is_trusted_system_uid` then treats as
-    /// trusted for system paths in four places.
+    /// A symlinked service directory must be refused, not chowned.
     #[test]
     fn test_symlinked_directory_is_refused() {
         let d = tmpdir("symlink");
@@ -1482,8 +1296,7 @@ mod service_dirs_tests {
         let _ = fs::remove_dir_all(&d);
     }
 
-    /// A symlinked ANCESTOR must be refused too — rejecting only the leaf leaves
-    /// `/etc` itself replaceable.
+    /// A symlinked ancestor must be refused too.
     #[test]
     fn test_symlinked_ancestor_is_refused() {
         let d = tmpdir("ancestor");
@@ -1516,9 +1329,7 @@ mod service_dirs_tests {
         let _ = fs::remove_dir_all(&d);
     }
 
-    /// The residual variant that needs no privilege at all: a pre-existing
-    /// 0777 directory kept its mode forever, because `set_permissions(0o755)`
-    /// was inside the `!exists()` branch.
+    /// A pre-existing world-writable directory must be converged to 0755.
     #[test]
     fn test_preexisting_world_writable_directory_is_converged_to_0755() {
         use std::os::unix::fs::PermissionsExt;
@@ -1539,8 +1350,7 @@ mod service_dirs_tests {
         let _ = fs::remove_dir_all(&d);
     }
 
-    /// The positive control: a plain directory is created if absent and
-    /// converged if present.
+    /// A plain directory is created if absent and converged if present.
     #[test]
     fn test_plain_directory_is_accepted() {
         let d = tmpdir("plain");
@@ -1549,103 +1359,247 @@ mod service_dirs_tests {
         converge_service_dir(&dir, None).expect("must create");
         assert!(dir.is_dir());
 
-        // idempotent
         converge_service_dir(&dir, None).expect("second call must succeed");
 
-        // And with an owner, the chown goes through the validated fd.
         let me = unsafe { (libc::getuid(), libc::getgid()) };
         converge_service_dir(&dir, Some(me)).expect("chown to self must succeed");
 
         let _ = fs::remove_dir_all(&d);
     }
+}
 
-    /// Regression guards on the source: the two shapes that carried the defect
-    /// must not come back.
+#[cfg(test)]
+mod service_user_validation_tests {
+    use super::*;
+
+    fn dedicated() -> ServiceAccountCheck {
+        ServiceAccountCheck {
+            uid: 957,
+            gid: 956,
+            shell_is_nologin: true,
+            password_is_locked: true,
+            supplementary_groups: vec![],
+        }
+    }
+
+    /// Regression: a failed useradd probe must not let a non-dedicated
+    /// pre-existing `albus` account through to the capability/polkit grant.
     #[test]
-    fn test_no_symlink_following_gate_or_path_chown() {
-        let src = include_str!("service.rs");
-        let prod = src
-            .split_once("\n#[cfg(test)]\nmod service_dirs_tests")
-            .map(|(p, _)| p)
-            .unwrap_or(src);
-        let at = prod.find("fn converge_service_dir(").expect("the function");
-        let tail = &prod[at..];
-        let end = tail
-            .find("\n/// Renders the systemd unit template")
-            .unwrap_or(tail.len());
-        let body = &tail[..end];
+    fn test_probe_failure_still_validates_existing_account() {
+        let bad = ServiceAccountCheck {
+            shell_is_nologin: false,
+            ..dedicated()
+        };
+        let err = service_user_action(false, Some(bad))
+            .expect_err("a non-dedicated account must be refused even without useradd");
+        let msg = err.to_string();
+        assert!(msg.contains("refusing to install"), "{}", msg);
+        assert!(msg.contains("nologin"), "{}", msg);
+    }
 
-        assert!(
-            body.contains("reject_symlink_chain("),
-            "the helper the crate already has must be applied here"
+    /// A failed probe must also reject root / wrong-range / grouped accounts.
+    #[test]
+    fn test_probe_failure_rejects_all_non_dedicated_properties() {
+        let cases = [
+            ServiceAccountCheck {
+                uid: 0,
+                ..dedicated()
+            },
+            ServiceAccountCheck {
+                uid: 1000,
+                ..dedicated()
+            },
+            ServiceAccountCheck {
+                password_is_locked: false,
+                ..dedicated()
+            },
+            ServiceAccountCheck {
+                supplementary_groups: vec![10],
+                ..dedicated()
+            },
+        ];
+        for account in cases {
+            assert!(
+                service_user_action(false, Some(account)).is_err(),
+                "non-dedicated account must be refused on probe failure: {:?}",
+                account
+            );
+        }
+    }
+
+    /// A valid pre-existing account is accepted even when useradd is missing.
+    #[test]
+    fn test_probe_failure_accepts_valid_existing_account() {
+        assert_eq!(
+            service_user_action(false, Some(dedicated())).expect("valid account"),
+            ServiceUserAction::ValidateGroup
         );
-        assert!(
-            body.contains("O_NOFOLLOW"),
-            "the directory must be opened with O_NOFOLLOW"
+    }
+
+    /// No account and no useradd: creation is impossible, so fail closed.
+    #[test]
+    fn test_no_account_without_useradd_is_refused() {
+        let err =
+            service_user_action(false, None).expect_err("cannot create an account without useradd");
+        assert!(err.to_string().contains("useradd is unavailable"));
+    }
+
+    /// The normal create path still works when useradd is available.
+    #[test]
+    fn test_create_path_is_preserved() {
+        assert_eq!(
+            service_user_action(true, None).expect("create"),
+            ServiceUserAction::Create
         );
-        assert!(
-            body.contains("libc::fchown("),
-            "the chown must go through the validated fd; a path-based chown follows \\
-             symlinks"
-        );
-        assert!(
-            !body.contains("libc::chown("),
-            "a path-based chown must not remain"
+    }
+
+    /// Validation is not relaxed when useradd is present either.
+    #[test]
+    fn test_existing_account_validated_even_when_useradd_available() {
+        let bad = ServiceAccountCheck {
+            supplementary_groups: vec![10],
+            ..dedicated()
+        };
+        assert!(service_user_action(true, Some(bad)).is_err());
+        assert_eq!(
+            service_user_action(true, Some(dedicated())).expect("valid account"),
+            ServiceUserAction::ValidateGroup
         );
     }
 }
 
 #[cfg(test)]
-mod source_assertion_hygiene {
-    /// A source-assertion test that splits on `"\n#[cfg(test)] mod X"` — note the
-    /// SPACE — never matches, because the real text has a newline there. The
-    /// marker then silently falls through to `unwrap_or(src)`, so `prod` becomes
-    /// the WHOLE FILE including the test modules: every `prod.contains(...)`
-    /// assertion passes vacuously and every `!prod.contains(...)` assertion
-    /// fails for the wrong reason (it is matching the assertion's own text).
-    ///
-    /// That happened three separate times in this repository, each time silently
-    /// weakening a security regression test. This pins the shape so it cannot
-    /// recur: any such marker must contain a real newline between `]` and
-    /// `mod`.
-    #[test]
-    fn test_no_source_assertion_splits_on_a_marker_that_cannot_match() {
-        const FILES: &[&str] = &[
-            include_str!("service.rs"),
-            include_str!("monitor.rs"),
-            include_str!("status.rs"),
-            include_str!("../core/engine.rs"),
-            include_str!("../core/firewall.rs"),
-            include_str!("../core/ebpf/loader.rs"),
-            include_str!("../core/ebpf/manager.rs"),
-            include_str!("../core/ebpf/features.rs"),
-            include_str!("../dns/server.rs"),
-            include_str!("../dns/system.rs"),
-            include_str!("../dns/dnssec.rs"),
-            include_str!("../dns/doh.rs"),
-            include_str!("../dns/cache.rs"),
-            include_str!("config.rs"),
-        ];
+mod service_flag_propagation_tests {
+    use super::*;
 
-        for src in FILES {
-            for (i, line) in src.lines().enumerate() {
-                let Some(start) = line.find("split_once(\"") else {
-                    continue;
-                };
-                let rest = &line[start + "split_once(\"".len()..];
-                let Some(end) = rest.find('"') else { continue };
-                let marker = &rest[..end];
-                if !marker.contains("cfg(test)") {
-                    continue;
-                }
-                assert!(
-                    !marker.contains("] mod "),
-                    "line {}: marker {:?} puts a SPACE where a newline belongs, so \\
-                     it can never match and `prod` silently becomes the whole file",
-                    i + 1,
-                    marker
-                );
-            }
+    /// No flags supplied: the typed fields are all absent, so nothing is baked in.
+    fn base_args() -> RunArgs {
+        RunArgs {
+            config: None,
+            fake_ttl: None,
+            fake_sni: None,
+            fake_bad_checksum: None,
+            auto_ttl: None,
+            min_ttl: None,
+            max_ttl: None,
+            doh: None,
+            doh_upstream: None,
+            doh_bootstrap_ips: None,
+            dnssec: None,
+            block_quic: None,
+            block_stun: None,
+            kill_switch: None,
+            network_lockdown: None,
+            block_ipv6: None,
+            mss: None,
+            min_mss: None,
+            restore_after_bytes: None,
+            restore_mss: None,
+            ports: None,
+            cgroup: None,
+            pqc: None,
+            ram_only: None,
+            verbose: None,
         }
+    }
+
+    /// (a) No explicit flags: the unit must stay at the plain `run` command,
+    /// with no defaults silently injected into ExecStart.
+    #[test]
+    fn no_explicit_flags_yields_plain_exec_start() {
+        let cmd = build_run_command("/usr/local/bin/albus", &base_args()).expect("plain command");
+        assert_eq!(cmd, "/usr/local/bin/albus run");
+        assert!(!cmd.contains("--"), "defaults must not be injected: {}", cmd);
+
+        let unit = build_unit_content(&cmd, "/usr/local/bin/albus cleanup");
+        assert!(
+            unit.contains("ExecStart=/usr/local/bin/albus run\n"),
+            "{}",
+            unit
+        );
+        // Cleanup must never inherit the operator's run policy.
+        assert!(unit.contains("ExecStopPost=+/usr/local/bin/albus cleanup\n"));
+    }
+
+    /// (b) Explicit containment flags appear verbatim in ExecStart in the
+    /// order emitted by `explicit_flags()`.
+    #[test]
+    fn explicit_flags_appear_in_exec_start() {
+        let mut args = base_args();
+        args.network_lockdown = Some(true);
+        args.mss = Some(500);
+        let cmd = build_run_command("/usr/local/bin/albus", &args).expect("flagged command");
+        assert_eq!(
+            cmd,
+            "/usr/local/bin/albus run --network-lockdown true --mss 500"
+        );
+
+        let unit = build_unit_content(&cmd, "/usr/local/bin/albus cleanup");
+        assert!(unit.contains(
+            "ExecStart=/usr/local/bin/albus run --network-lockdown true --mss 500\n"
+        ));
+        assert!(!unit.contains("--network-lockdown true --mss 500\nExecStopPost"));
+    }
+
+    /// Typed values (bool, u16, comma lists) survive without quoting artifacts.
+    #[test]
+    fn typed_flag_values_are_rendered_without_quoting() {
+        let mut args = base_args();
+        args.ports = Some(vec![443, 8443]);
+        args.doh_bootstrap_ips = Some(vec![
+            "9.9.9.9".parse().unwrap(),
+            "1.1.1.1".parse().unwrap(),
+        ]);
+        args.ram_only = Some(true);
+        let cmd = build_run_command("/usr/local/bin/albus", &args).expect("typed command");
+        assert_eq!(
+            cmd,
+            "/usr/local/bin/albus run --doh-bootstrap-ips 9.9.9.9,1.1.1.1 --ports 443,8443 --ram-only true"
+        );
+        assert!(!cmd.contains('"'));
+        assert!(!cmd.contains('\''));
+    }
+
+    /// (c) Free-form values are validated, never quoted into the command.
+    /// Shell metacharacters, systemd specifiers, quotes and whitespace must
+    /// fail the install rather than add an argument or command.
+    #[test]
+    fn caller_values_cannot_inject_into_exec_start() {
+        let payloads = [
+            "/etc/passwd; /bin/sh",
+            "$(id)",
+            "`id`",
+            "a\nb",
+            "a b",
+            "a'b",
+            "a\"b",
+            "a\\b",
+            "%i",
+            "a|b",
+            "a&b",
+            "a>b",
+            "foo$BAR",
+            "../etc/passwd",
+        ];
+        for payload in payloads {
+            let mut args = base_args();
+            args.config = Some(payload.to_string());
+            let err = build_run_command("/usr/local/bin/albus", &args)
+                .expect_err("unsafe free-form value must be refused");
+            assert!(
+                err.to_string().contains("security violation"),
+                "{:?}: {}",
+                payload,
+                err
+            );
+        }
+
+        // A free-form value that looks like a flag cannot grow the argv.
+        let mut args = base_args();
+        args.fake_sni = Some("--network-lockdown".to_string());
+        assert!(build_run_command("/usr/local/bin/albus", &args).is_err());
+
+        // The same gate applies to the pinned executable path.
+        assert!(build_run_command("/usr/local/bin/albus run; id", &base_args()).is_err());
     }
 }

@@ -1,4 +1,4 @@
-//! automated hop distance estimation and optimal time-to-live calculation for middlebox desynchronization.
+//! Hop-distance estimation and optimal TTL calculation for middlebox desync.
 
 pub mod cache;
 pub mod probe;

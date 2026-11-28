@@ -1,4 +1,4 @@
-//! raw network socket creation and direct ipv4/ipv6 packet transmission via ip_hdrincl.
+//! raw socket creation and l3/l4 packet transmission via ip_hdrincl.
 
 pub mod packet;
 pub mod types;
@@ -6,17 +6,20 @@ pub mod types;
 pub use packet::build_packet_stack_opts;
 pub use types::ConnInfo;
 
+#[cfg(unix)]
 use std::io::{Error, Result};
+#[cfg(unix)]
 use std::os::raw::c_int;
 
-// raw socket wrapper configured with ip_hdrincl to construct custom l3/l4 headers
+
+#[cfg(unix)]
 pub struct RawSocket {
     fd: c_int,
     fd_v6: Option<c_int>,
 }
 
+#[cfg(unix)]
 impl RawSocket {
-    // initializes raw socket descriptors bound to ipv4 and optional ipv6
     pub fn new() -> Result<Self> {
         unsafe {
             let fd = libc::socket(libc::AF_INET, libc::SOCK_RAW, libc::IPPROTO_RAW);
@@ -24,7 +27,6 @@ impl RawSocket {
                 return Err(Error::last_os_error());
             }
 
-            // set ip_hdrincl socket option indicating user-provided ipv4 header
             let optval: c_int = 1;
             let res = libc::setsockopt(
                 fd,
@@ -40,7 +42,7 @@ impl RawSocket {
                 return Err(err);
             }
 
-            // attempt raw ipv6 socket initialization (optional, graceful fallback if ipv6 disabled)
+            // ipv6 raw socket is optional; fall back gracefully if ipv6 is disabled
             let fd_v6 = libc::socket(libc::AF_INET6, libc::SOCK_RAW, libc::IPPROTO_RAW);
             let fd_v6_opt = if fd_v6 >= 0 {
                 const IPV6_HDRINCL: c_int = 36;
@@ -68,7 +70,6 @@ impl RawSocket {
         }
     }
 
-    // transmits raw packet payload with custom ip time-to-live and tcp checksum control
     pub fn send_fake_opts(
         &self,
         conn: &ConnInfo,
@@ -77,8 +78,7 @@ impl RawSocket {
         bad_checksum: bool,
     ) -> Result<usize> {
         let pkt = build_packet_stack_opts(conn, payload, ttl, bad_checksum);
-        // Oversize builds yield an empty packet — refuse to sendto(fd, 0 bytes)
-        // and misreport Ok(0) as success; surface it so the caller warns.
+        // An oversize build yields an empty packet; sending it would falsely report success.
         if pkt.len() == 0 {
             return Err(Error::other(format!(
                 "oversize fake payload ({} bytes) exceeds stack packet cap",
@@ -146,6 +146,7 @@ impl RawSocket {
     }
 }
 
+#[cfg(unix)]
 impl Drop for RawSocket {
     fn drop(&mut self) {
         unsafe {
@@ -161,5 +162,7 @@ impl Drop for RawSocket {
     }
 }
 
+#[cfg(unix)]
 unsafe impl Send for RawSocket {}
+#[cfg(unix)]
 unsafe impl Sync for RawSocket {}

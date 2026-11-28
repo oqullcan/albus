@@ -2,17 +2,21 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-// lookup key derived from queried fqdn labels and resource record type
+/// Cache key derived from the queried name, type, class, and DO bit.
+///
+/// QCLASS is part of the key so an IN answer can never be served to a CH
+/// (or any other class) query with the same QNAME/QTYPE/DO-bit combination.
 #[derive(Clone, Hash, Eq, PartialEq, Debug)]
 pub struct DnsCacheKey {
     pub name: String,
     pub qtype: u16,
+    pub qclass: u16,
     pub do_bit: bool,
 }
 
-// cached response payload with calculated wall-clock expiry instant
+/// Cached response wire bytes and their expiry instant.
 #[derive(Clone, Debug)]
 pub struct DnsCacheEntry {
     pub response_wire: Vec<u8>,
@@ -21,7 +25,7 @@ pub struct DnsCacheEntry {
 
 impl Drop for DnsCacheEntry {
     fn drop(&mut self) {
-        // volatile memory zeroization preventing cold-boot and memory-dump forensic inspection
+        // Volatile writes keep the zeroing from being optimized away.
         for byte in self.response_wire.iter_mut() {
             unsafe {
                 std::ptr::write_volatile(byte, 0);
@@ -30,7 +34,7 @@ impl Drop for DnsCacheEntry {
     }
 }
 
-// bounded hash map storing raw dns wire responses
+/// Bounded in-memory cache of raw DNS wire responses.
 pub struct DnsCache {
     entries: Mutex<HashMap<DnsCacheKey, DnsCacheEntry>>,
     max_entries: usize,
@@ -44,7 +48,7 @@ impl DnsCache {
         }
     }
 
-    // retrieves cached response wire bytes and substitutes transaction id to match client query
+    /// Returns a cached response with its transaction ID rewritten for the query.
     pub fn get(&self, query_bytes: &[u8]) -> Option<Vec<u8>> {
         if query_bytes.len() < 12 {
             return None;
@@ -58,7 +62,6 @@ impl DnsCache {
             if entry.expires_at > now {
                 let mut resp = entry.response_wire.clone();
                 if resp.len() >= 2 {
-                    // overwrite header transaction identifier (bytes 0-1) with client query id
                     resp[0] = query_bytes[0];
                     resp[1] = query_bytes[1];
                 }
@@ -71,9 +74,7 @@ impl DnsCache {
         None
     }
 
-    // clears all entries from the in-memory cache
-    /// Number of live entries. Useful for operator-visible flush confirmation:
-    /// "flushed N" is only truthful if something can be counted.
+    /// Number of live entries.
     pub fn len(&self) -> usize {
         self.entries.lock().map(|m| m.len()).unwrap_or(0)
     }
@@ -88,7 +89,7 @@ impl DnsCache {
         }
     }
 
-    // parses minimum ttl across answer section and inserts wire response into cache
+    /// Caches a response using the minimum TTL across its answers.
     pub fn insert(&self, query_bytes: &[u8], response_bytes: &[u8]) {
         if query_bytes.len() < 12 || response_bytes.len() < 12 {
             return;
@@ -100,6 +101,25 @@ impl DnsCache {
         };
 
         let ttl_secs = extract_min_ttl(response_bytes).clamp(5, 600);
+        let ttl_secs = match scan_rrsig_expiration(response_bytes) {
+            // A malformed signature cannot vouch for the response lifetime.
+            RrsigScan::Malformed => return,
+            RrsigScan::Absent => ttl_secs,
+            RrsigScan::Present { expiration } => {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(u64::MAX);
+                let remaining = (expiration as u64)
+                    .saturating_sub(now)
+                    .min(u64::from(ttl_secs));
+                // An expired signature must not keep an AD=1 answer alive.
+                if remaining == 0 {
+                    return;
+                }
+                remaining as u32
+            }
+        };
         let expires_at = Instant::now() + Duration::from_secs(ttl_secs as u64);
 
         let mut map = match self.entries.lock() {
@@ -108,7 +128,6 @@ impl DnsCache {
         };
 
         if map.len() >= self.max_entries {
-            // purge expired cache entries upon reaching capacity limit
             let now = Instant::now();
             map.retain(|_, v| v.expires_at > now);
             if map.len() >= self.max_entries {
@@ -128,17 +147,14 @@ impl DnsCache {
     }
 }
 
-// FP-06: outcome of scanning the additional section for an OPT pseudo-RR.
-// Malformed input is distinct from "no OPT present" so callers can fail
-// closed (skip cache) instead of guessing the DO bit.
+/// OPT-scan outcome; malformed is distinct from absent so callers fail closed.
 pub(crate) enum OptScan {
     Malformed,
     Absent,
     Present { ttl_offset: usize },
 }
 
-// skips one DNS name (labels and/or compression pointers), returning the
-// offset just past it. Strictly bounded — None on any truncation.
+// Strictly bounded: None on any truncation.
 fn skip_name(data: &[u8], mut pos: usize) -> Option<usize> {
     let mut steps = 0;
     loop {
@@ -154,7 +170,7 @@ fn skip_name(data: &[u8], mut pos: usize) -> Option<usize> {
             if pos + 2 > data.len() {
                 return None;
             }
-            // pointer: name ends here (target not followed — only DO bit needed)
+            // Pointer ends the name; target not followed since only the DO bit is needed.
             return Some(pos + 2);
         }
         if len & 0xC0 != 0 {
@@ -164,7 +180,7 @@ fn skip_name(data: &[u8], mut pos: usize) -> Option<usize> {
     }
 }
 
-// locates the OPT RR's 4-byte TTL field (DO flag lives in its low 16 bits).
+/// Locates the OPT RR's TTL field (DO flag in its low 16 bits).
 pub(crate) fn scan_opt(data: &[u8]) -> OptScan {
     if data.len() < 12 {
         return OptScan::Malformed;
@@ -173,7 +189,6 @@ pub(crate) fn scan_opt(data: &[u8]) -> OptScan {
     if arcount == 0 {
         return OptScan::Absent;
     }
-    // skip question section: QNAME + QTYPE(2) + QCLASS(2)
     let mut pos = match skip_name(data, 12) {
         Some(p) => p,
         None => return OptScan::Malformed,
@@ -187,7 +202,6 @@ pub(crate) fn scan_opt(data: &[u8]) -> OptScan {
             Some(p) => p,
             None => return OptScan::Malformed,
         };
-        // TYPE(2) CLASS(2) TTL(4) RDLEN(2)
         if pos + 10 > data.len() {
             return OptScan::Malformed;
         }
@@ -207,8 +221,7 @@ pub(crate) fn scan_opt(data: &[u8]) -> OptScan {
     OptScan::Absent
 }
 
-// FP-06: exact RFC 6891 DO bit (0x8000 in OPT TTL low 16), never ARCOUNT proxy.
-// None = malformed input → callers must skip cache (fail closed).
+/// Exact RFC 6891 DO bit from the OPT TTL; None on malformed input.
 pub fn extract_do_bit(data: &[u8]) -> Option<bool> {
     match scan_opt(data) {
         OptScan::Malformed => None,
@@ -225,28 +238,7 @@ pub fn extract_do_bit(data: &[u8]) -> Option<bool> {
     }
 }
 
-// Parses question-section domain labels (RFC 1035) and qtype from the wire.
-//
-// The result is a cache key AND the DNSSEC negative-verdict key, so this must
-// be a strict, injective image of the question: two different questions must
-// never share one key. The previous version dropped labels that were not
-// valid UTF-8 and accepted `.`/control bytes inside a label, so
-// `labels.join(".")` was many-to-one — the single-label name
-// `example.com` and the real two-label `example.com` produced identical keys,
-// letting any unprivileged local process poison or evict the shared response
-// cache (and replay a stale Bogus verdict) for a chosen domain with one
-// 33-byte datagram.
-//
-// Rules, each rejecting the whole query rather than mangling the name:
-//   * reserved label types (`len & 0xC0 != 0`), including compression
-//     pointers — RFC 1035 §4.1.2 forbids pointers in a question section, and
-//     following one here would read QTYPE out of the pointer's own bytes;
-//   * labels that are not valid UTF-8 — dropped silently before, which merged
-//     distinct names together;
-//   * labels failing `label_is_safe`, the same allowlist the response parser
-//     applies, so a hostile label cannot reach a map key, a queue entry or a
-//     log field;
-//   * an empty name.
+/// Extracts the cache key (name, qtype, qclass, DO bit) from a query wire.
 pub fn extract_query_key(data: &[u8]) -> Option<DnsCacheKey> {
     if data.len() < 16 {
         return None;
@@ -269,8 +261,7 @@ pub fn extract_query_key(data: &[u8]) -> Option<DnsCacheKey> {
             pos += 1;
             break;
         }
-        // Reserved label type, including a 0xC0 compression pointer: reject
-        // rather than treating it as an end-of-name.
+        // Reserved label types (incl. pointers) must not terminate the name.
         if (len & 0xC0) != 0 {
             return None;
         }
@@ -289,22 +280,24 @@ pub fn extract_query_key(data: &[u8]) -> Option<DnsCacheKey> {
     if labels.is_empty() {
         return None;
     }
-    if pos + 2 > data.len() {
+    // A question is QNAME + QTYPE + QCLASS (4 bytes after the name).
+    if pos + 4 > data.len() {
         return None;
     }
 
     let qtype = ((data[pos] as u16) << 8) | (data[pos + 1] as u16);
-    // FP-06: exact DO bit in cache key so dnssec on/off responses are never
-    // cross-served. Malformed OPT section → None → callers skip cache.
+    let qclass = ((data[pos + 2] as u16) << 8) | (data[pos + 3] as u16);
+    // DO bit in the key prevents cross-serving DNSSEC on/off responses.
     let do_bit = extract_do_bit(data)?;
     Some(DnsCacheKey {
         name: labels.join("."),
         qtype,
+        qclass,
         do_bit,
     })
 }
 
-// parses answer section resource records to compute lowest ttl value
+/// Computes the lowest TTL across the answer records.
 pub fn extract_min_ttl(data: &[u8]) -> u32 {
     if data.len() < 12 {
         return 60;
@@ -319,7 +312,6 @@ pub fn extract_min_ttl(data: &[u8]) -> u32 {
 
     let mut pos = 12;
 
-    // skip question section records
     for _ in 0..qdcount {
         while pos < data.len() {
             let len = data[pos] as usize;
@@ -333,7 +325,7 @@ pub fn extract_min_ttl(data: &[u8]) -> u32 {
             }
             pos += 1 + len;
         }
-        pos += 4; // skip qtype and qclass
+        pos += 4;
     }
 
     let mut min_ttl = 300u32;
@@ -379,6 +371,83 @@ pub fn extract_min_ttl(data: &[u8]) -> u32 {
     min_ttl
 }
 
+/// RRSIG scan outcome; malformed is distinct from absent so callers fail closed.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RrsigScan {
+    Malformed,
+    Absent,
+    Present { expiration: u32 },
+}
+
+/// Finds the earliest RRSIG signature expiration (Unix seconds) across all RR
+/// sections. Any truncation makes the whole response malformed, so callers can
+/// refuse to cache a response whose signature lifetime cannot be established.
+pub(crate) fn scan_rrsig_expiration(data: &[u8]) -> RrsigScan {
+    if data.len() < 12 {
+        return RrsigScan::Malformed;
+    }
+
+    let counts: [usize; 4] = [4, 6, 8, 10]
+        .map(|i| ((data[i] as usize) << 8) | (data[i + 1] as usize));
+    let mut pos = 12usize;
+
+    for _ in 0..counts[0] {
+        // The legacy cache tolerates a question that ends early; such a
+        // response has no readable RRSIG to cap its TTL with.
+        pos = match skip_name(data, pos) {
+            Some(p) => p,
+            None => return RrsigScan::Absent,
+        };
+        pos = match pos.checked_add(4) {
+            Some(p) => p,
+            None => return RrsigScan::Absent,
+        };
+        if pos > data.len() {
+            return RrsigScan::Absent;
+        }
+    }
+
+    let mut earliest: Option<u32> = None;
+    for &count in &counts[1..] {
+        for _ in 0..count {
+            pos = match skip_name(data, pos) {
+                Some(p) => p,
+                None => return RrsigScan::Malformed,
+            };
+            if pos + 10 > data.len() {
+                return RrsigScan::Malformed;
+            }
+            let rr_type = u16::from_be_bytes([data[pos], data[pos + 1]]);
+            let rdlen = u16::from_be_bytes([data[pos + 8], data[pos + 9]]) as usize;
+            let rd_start = pos + 10;
+            let rd_end = match rd_start.checked_add(rdlen) {
+                Some(end) => end,
+                None => return RrsigScan::Malformed,
+            };
+            if rd_end > data.len() {
+                return RrsigScan::Malformed;
+            }
+            if rr_type == 46 && rdlen >= 12 {
+                // RRSIG RDATA: type covered(2), alg(1), labels(1),
+                // original TTL(4), signature expiration(4), ...
+                let expiration = u32::from_be_bytes([
+                    data[rd_start + 8],
+                    data[rd_start + 9],
+                    data[rd_start + 10],
+                    data[rd_start + 11],
+                ]);
+                earliest = Some(earliest.map_or(expiration, |e: u32| e.min(expiration)));
+            }
+            pos = rd_end;
+        }
+    }
+
+    match earliest {
+        Some(expiration) => RrsigScan::Present { expiration },
+        None => RrsigScan::Absent,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -415,6 +484,56 @@ mod tests {
         assert_eq!(&hit[hit.len() - 4..], &[93, 184, 216, 34]);
     }
 
+    /// QCLASS must segregate cache entries: an IN answer must never be served
+    /// to a CH query that otherwise has the same name, type and DO bit.
+    #[test]
+    fn test_in_insert_is_not_served_to_ch_query() {
+        let cache = DnsCache::new(100);
+
+        // fp06_query ends with QTYPE=A, QCLASS=IN and no additionals.
+        let in_query = fp06_query(&[]);
+        let mut ch_query = in_query.clone();
+        let last = ch_query.len();
+        ch_query[last - 2] = 0x00;
+        ch_query[last - 1] = 0x03; // CH
+
+        let in_key = extract_query_key(&in_query).expect("IN query has a key");
+        let ch_key = extract_query_key(&ch_query).expect("CH query has a key");
+        assert_eq!(in_key.qclass, 1);
+        assert_eq!(ch_key.qclass, 3);
+        assert_eq!(in_key.name, ch_key.name);
+        assert_eq!(in_key.qtype, ch_key.qtype);
+        assert_eq!(in_key.do_bit, ch_key.do_bit);
+        assert_ne!(
+            in_key, ch_key,
+            "IN and CH must not share a single cache key"
+        );
+
+        // Minimum valid response header: no answers means the cached TTL is
+        // clamped to the default, which is enough to prove the hit/miss split.
+        let mut response = in_query.clone();
+        response[2] = 0x81;
+        response[3] = 0x80;
+        cache.insert(&in_query, &response);
+
+        let in_hit = cache.get(&in_query).expect("control: IN query must hit");
+        assert_eq!(in_hit[0], in_query[0]);
+        assert_eq!(in_hit[1], in_query[1]);
+        assert!(
+            cache.get(&ch_query).is_none(),
+            "a CH query must not receive the cached IN answer"
+        );
+    }
+
+    /// A question truncated before QCLASS must fail closed rather than keying
+    /// on a partially parsed question.
+    #[test]
+    fn test_question_without_qclass_is_rejected() {
+        let mut q = fp06_query(&[]);
+        q.truncate(q.len() - 1);
+        assert!(extract_query_key(&q).is_none());
+    }
+
     fn fp06_query(arcount_extra: &[u8]) -> Vec<u8> {
         let mut q = vec![
             0xAB, 0xCD, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -430,7 +549,7 @@ mod tests {
         q
     }
 
-    // FP-06: OPT-without-DO and OPT-with-DO must NOT share a cache key.
+    /// DO-bit variants must never share a cache key.
     #[test]
     fn test_do_bit_exact_not_arcount_proxy() {
         // no additionals → false
@@ -459,6 +578,144 @@ mod tests {
         // arcount still 1 but OPT truncated
         assert_eq!(extract_query_key(&bad), None);
     }
+
+    fn rrsig_record(expiration: u32) -> Vec<u8> {
+        let mut rdata = Vec::new();
+        rdata.extend_from_slice(&1u16.to_be_bytes()); // type covered: A
+        rdata.push(8); // algorithm
+        rdata.push(2); // labels
+        rdata.extend_from_slice(&300u32.to_be_bytes()); // original TTL
+        rdata.extend_from_slice(&expiration.to_be_bytes());
+        rdata.extend_from_slice(&expiration.saturating_sub(60).to_be_bytes());
+        rdata.extend_from_slice(&1234u16.to_be_bytes()); // key tag
+        rdata.push(0); // signer name: root
+
+        let mut rr = vec![0xC0, 0x0C, 0x00, 46, 0x00, 0x01];
+        rr.extend_from_slice(&300u32.to_be_bytes());
+        rr.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        rr.extend_from_slice(&rdata);
+        rr
+    }
+
+    fn response_with_rrsig(answer_ttl: u32, expiration: u32) -> Vec<u8> {
+        let mut resp = vec![0x12, 0x34, 0x81, 0x80, 0x00, 0x01, 0x00, 0x02, 0, 0, 0, 0];
+        resp.extend_from_slice(&[
+            7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0, 0, 1, 0, 1,
+        ]);
+        resp.extend_from_slice(&[0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01]);
+        resp.extend_from_slice(&answer_ttl.to_be_bytes());
+        resp.extend_from_slice(&[0, 4, 93, 184, 216, 34]);
+        resp.extend_from_slice(&rrsig_record(expiration));
+        resp
+    }
+
+    fn unix_secs() -> u32 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock after the epoch")
+            .as_secs() as u32
+    }
+
+    #[test]
+    fn test_rrsig_expiration_caps_cached_ttl_below_signature_lifetime() {
+        let cache = DnsCache::new(16);
+        let query = fp06_query(&[]);
+        let expiration = unix_secs() + 30;
+        let resp = response_with_rrsig(3600, expiration);
+
+        assert_eq!(
+            scan_rrsig_expiration(&resp),
+            RrsigScan::Present { expiration }
+        );
+        cache.insert(&query, &resp);
+
+        let entry = cache
+            .entries
+            .lock()
+            .expect("cache lock")
+            .values()
+            .next()
+            .cloned()
+            .expect("entry cached");
+        let remaining = entry.expires_at.saturating_duration_since(Instant::now());
+        assert!(
+            remaining <= Duration::from_secs(31),
+            "an AD=1 answer must not outlive its RRSIG: {:?}",
+            remaining
+        );
+        assert!(
+            remaining >= Duration::from_secs(25),
+            "the normal TTL bounds must still allow a short cache life: {:?}",
+            remaining
+        );
+    }
+
+    #[test]
+    fn test_expired_rrsig_is_not_cached() {
+        let cache = DnsCache::new(16);
+        let expiration = unix_secs().saturating_sub(10);
+        cache.insert(&fp06_query(&[]), &response_with_rrsig(600, expiration));
+        assert_eq!(cache.len(), 0, "an expired signature must not be cached");
+    }
+
+    #[test]
+    fn test_earliest_rrsig_expiration_wins_and_malformed_fails_closed() {
+        let mut resp = response_with_rrsig(600, unix_secs() + 600);
+        resp[7] = 3; // ancount
+        resp.extend_from_slice(&rrsig_record(unix_secs() + 20));
+        match scan_rrsig_expiration(&resp) {
+            RrsigScan::Present { expiration } => {
+                assert!(expiration <= unix_secs() + 21);
+            }
+            other => panic!("expected an RRSIG expiration, got {:?}", other),
+        }
+
+        resp.push(0); // truncated trailing RR
+        resp[7] = 4; // declare it so the scanner must parse it
+        assert!(matches!(scan_rrsig_expiration(&resp), RrsigScan::Malformed));
+        cache_insert_rejects_malformed(&resp);
+    }
+
+    fn cache_insert_rejects_malformed(resp: &[u8]) {
+        let cache = DnsCache::new(16);
+        cache.insert(&fp06_query(&[]), resp);
+        assert_eq!(cache.len(), 0, "malformed signatures must not be cached");
+    }
+
+    #[test]
+    fn test_unsigned_response_keeps_existing_ttl_bounds() {
+        let cache = DnsCache::new(16);
+        let query = fp06_query(&[]);
+        let mut resp = query.clone();
+        resp[2] = 0x81;
+        resp[3] = 0x80;
+        resp[7] = 1; // ancount
+        resp.extend_from_slice(&[0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01]);
+        resp.extend_from_slice(&3600u32.to_be_bytes());
+        resp.extend_from_slice(&[0, 4, 93, 184, 216, 34]);
+        assert!(matches!(scan_rrsig_expiration(&resp), RrsigScan::Absent));
+
+        cache.insert(&query, &resp);
+        let entry = cache
+            .entries
+            .lock()
+            .expect("cache lock")
+            .values()
+            .next()
+            .cloned()
+            .expect("entry cached");
+        let remaining = entry.expires_at.saturating_duration_since(Instant::now());
+        assert!(
+            remaining <= Duration::from_secs(301),
+            "the existing TTL must stay within the cache bounds: {:?}",
+            remaining
+        );
+        assert!(
+            remaining >= Duration::from_secs(295),
+            "the existing bounds must remain: {:?}",
+            remaining
+        );
+    }
 }
 
 #[cfg(test)]
@@ -481,11 +738,7 @@ mod key_injectivity_tests {
         m
     }
 
-    /// DNS-01: the single-label name whose bytes ARE "example.com" must not
-    /// resolve to the same key as the real two-label `example.com`. Before the
-    /// fix both produced `("example.com", 1, false)`, so one 33-byte datagram
-    /// from any unprivileged local process could evict or poison the shared
-    /// response cache for that domain.
+    /// A smuggled single-label name must not collide with the real domain's key.
     #[test]
     fn test_single_label_smuggled_name_cannot_collide() {
         let victim = query(&[b"example", b"com"], 1);

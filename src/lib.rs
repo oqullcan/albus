@@ -1,13 +1,16 @@
 //! ebpf sock_ops kernel instrumentation and doh resolver library.
-#![allow(dead_code, unused_imports, unused_variables, clippy::all)]
+
 
 pub mod app;
 pub mod core;
 pub mod dns;
+pub mod output;
+#[cfg(windows)]
+pub mod platform;
 
-// re-exports for public interface and integration test crates
 pub use app::cli;
 pub use app::config;
+#[cfg(unix)]
 pub use app::monitor;
 pub use app::service;
 pub use app::status;

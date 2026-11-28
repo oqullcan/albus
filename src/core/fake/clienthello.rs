@@ -1,37 +1,32 @@
-//! rfc 5246 / rfc 8446 compliant tls clienthello record generator with custom server name indication and post-quantum kyber768 key shares.
+//! tls clienthello generator with custom sni and post-quantum key shares.
 
 use std::sync::LazyLock;
 
-// static pre-compiled clienthello payload embedding www.google.com sni
 pub static FAKE_TLS_CLIENT_HELLO: LazyLock<Vec<u8>> =
     LazyLock::new(|| build_fake_client_hello("www.google.com"));
 
-// constructs valid binary tls record containing handshake protocol and sni extension
 pub fn build_fake_client_hello(sni_host: &str) -> Vec<u8> {
     build_fake_client_hello_opts(sni_host, true)
 }
 
-// constructs valid tls clienthello with optional post-quantum cryptography (ml-kem / kyber768) extensions
 pub fn build_fake_client_hello_opts(sni_host: &str, pqc: bool) -> Vec<u8> {
     let sni_bytes = sni_host.as_bytes();
     let sni_len = sni_bytes.len();
 
-    // 1. server name indication extension payload (rfc 6066):
-    // name_type (0x00 host_name) + host_name_length (2 bytes) + host_name_bytes
+    // sni payload: name_type (0x00) + 2-byte length + host bytes (rfc 6066).
     let mut sni_payload = Vec::with_capacity(1 + 2 + sni_len);
     sni_payload.push(0x00);
     sni_payload.push((sni_len >> 8) as u8);
     sni_payload.push(sni_len as u8);
     sni_payload.extend_from_slice(sni_bytes);
 
-    // 2. sni server name list container
     let sni_list_len = sni_payload.len();
     let mut sni_ext_data = Vec::with_capacity(2 + sni_list_len);
     sni_ext_data.push((sni_list_len >> 8) as u8);
     sni_ext_data.push(sni_list_len as u8);
     sni_ext_data.extend_from_slice(&sni_payload);
 
-    // 3. extension header: extension_type (0x0000) + extension_data_length (2 bytes)
+    // extension header: type (0x0000) + 2-byte length.
     let mut sni_ext = Vec::with_capacity(4 + sni_ext_data.len());
     sni_ext.push(0x00);
     sni_ext.push(0x00);
@@ -39,7 +34,6 @@ pub fn build_fake_client_hello_opts(sni_host: &str, pqc: bool) -> Vec<u8> {
     sni_ext.push(sni_ext_data.len() as u8);
     sni_ext.extend_from_slice(&sni_ext_data);
 
-    // 4. assemble extensions container
     let mut extensions = Vec::new();
     extensions.extend_from_slice(&sni_ext);
 
@@ -78,7 +72,6 @@ pub fn build_fake_client_hello_opts(sni_host: &str, pqc: bool) -> Vec<u8> {
         extensions.extend_from_slice(&key_share_ext);
     }
 
-    // 5. clienthello structure
     let mut body = Vec::new();
     body.push(0x03); // client_version major (tls 1.2 legacy)
     body.push(0x03); // client_version minor
@@ -87,12 +80,11 @@ pub fn build_fake_client_hello_opts(sni_host: &str, pqc: bool) -> Vec<u8> {
     body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]); // cipher_suites (tls_aes_128_gcm_sha256)
     body.extend_from_slice(&[0x01, 0x00]); // legacy_compression_methods (null compression)
 
-    // 6. append extensions vector length and contents
     body.push((extensions.len() >> 8) as u8);
     body.push(extensions.len() as u8);
     body.extend_from_slice(&extensions);
 
-    // 7. handshake header: msg_type (0x01 client_hello) + length (uint24)
+    // handshake header: msg_type (0x01) + uint24 length.
     let mut handshake = Vec::with_capacity(4 + body.len());
     handshake.push(0x01);
     let body_len = body.len();
@@ -101,7 +93,7 @@ pub fn build_fake_client_hello_opts(sni_host: &str, pqc: bool) -> Vec<u8> {
     handshake.push(body_len as u8);
     handshake.extend_from_slice(&body);
 
-    // 8. tls plaintext record layer header: content_type (0x16 handshake) + legacy_version (0x0301) + length
+    // record header: content_type (0x16) + legacy_version + length.
     let mut record = Vec::with_capacity(5 + handshake.len());
     record.push(0x16);
     record.push(0x03);

@@ -1,34 +1,5 @@
 //! rfc 9460 service binding and https resource record (type 65) parser for echconfiglist extraction.
 
-// ACCEPTED RISK, documented rather than silently carried.
-//
-// The ECHConfigList fed into the TLS handshake comes from the configured DoH
-// upstream and is never validated against DNSSEC. A hostile or compromised
-// upstream can therefore steer where the ClientHello is encrypted to.
-//
-// Why this is accepted rather than fixed:
-//   * the same upstream already supplies every DNS answer, including for
-//     names that are not DNSSEC-signed, so DNSSEC would not be a new
-//     requirement being waived -- it is simply a different, stronger
-//     requirement that this particular input does not meet;
-//   * there is no DNSSEC-protected record type that carries ECHConfigs.
-//     RFC 9460 SVCB/HTTPS records are DNSSEC-signable in principle, but the
-//     upstream that hands us the ECH config is the party we would have to
-//     authenticate the chain to, which is the thing in question;
-//   * ECH is a privacy feature the operator opts into. Its value is
-//     proportional to the resolver's honesty, so an attacker willing to
-//     subvert TLS to a chosen server can already observe the plaintext SNI
-//     it is hiding.
-//
-// What is enforced here: length bounds, a domain-length limit, and
-// `EchConfig::new` validation before anything enters the cache, so no
-// unparseable bytes can be handed to rustls.
-//
-// If this ever needs to be closed, the shape is an operator-supplied
-// allowlist of ECH public keys (the configs are public values, comparable
-// to a certificate pin), not DNSSEC. Tracking that as follow-up work rather
-// than implying the path is authenticated when it is not.
-
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
@@ -37,7 +8,7 @@ pub const DNS_TYPE_SVCB: u16 = 64;
 pub const DNS_TYPE_HTTPS: u16 = 65;
 pub const SVC_PARAM_ECH: u16 = 0x0005;
 
-// extracts raw echconfiglist byte payload from rfc 9460 svcb / https rdata records
+/// Extracts the ECHConfigList payload from SVCB/HTTPS RDATA.
 pub fn parse_https_ech_config(rdata: &[u8]) -> Option<Vec<u8>> {
     if rdata.len() < 2 {
         return None;
@@ -46,7 +17,6 @@ pub fn parse_https_ech_config(rdata: &[u8]) -> Option<Vec<u8>> {
     let _priority = ((rdata[0] as u16) << 8) | (rdata[1] as u16);
     let mut pos = 2;
 
-    // parse targetname uncompressed domain labels (bounds-checked each step)
     while pos < rdata.len() {
         let label_len = rdata[pos] as usize;
         pos += 1;
@@ -66,7 +36,6 @@ pub fn parse_https_ech_config(rdata: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
 
-    // parse svcparam key-value pairs
     let params_data = &rdata[pos..];
     let mut param_pos = 0;
 
@@ -81,7 +50,6 @@ pub fn parse_https_ech_config(rdata: &[u8]) -> Option<Vec<u8>> {
             break;
         }
 
-        // key 0x0005 corresponds to echconfiglist parameter
         if param_key == SVC_PARAM_ECH {
             return Some(params_data[param_pos..param_pos + param_len].to_vec());
         }
@@ -92,7 +60,132 @@ pub fn parse_https_ech_config(rdata: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-// synchronized lookup table caching extracted ech configurations
+fn take_bytes<'a>(data: &'a [u8], pos: &mut usize, len: usize) -> Option<&'a [u8]> {
+    let end = pos.checked_add(len)?;
+    if end > data.len() {
+        return None;
+    }
+    let out = &data[*pos..end];
+    *pos = end;
+    Some(out)
+}
+
+fn read_u16(data: &[u8], pos: &mut usize) -> Option<u16> {
+    let bytes = take_bytes(data, pos, 2)?;
+    Some(u16::from_be_bytes([bytes[0], bytes[1]]))
+}
+
+fn valid_public_name(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty()
+        || bytes.len() > 253
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return None;
+    }
+    std::str::from_utf8(bytes)
+        .ok()
+        .map(|name| name.to_ascii_lowercase())
+}
+
+/// Extracts the `public_name` from one ECHConfig. Both the layout rustls 0.23
+/// parses and the older draft-13 layout are understood; anything else fails
+/// closed because an unreadable config cannot be checked against the upstream.
+#[allow(dead_code)]
+fn parse_ech_public_name(contents: &[u8]) -> Option<String> {
+    // rustls 0.23 / esni-24 layout.
+    let mut pos = 0usize;
+    let rustls_name = (|| {
+        take_bytes(contents, &mut pos, 1)?; // key_config_id
+        take_bytes(contents, &mut pos, 2)?; // kem_id
+        let key_len = read_u16(contents, &mut pos)? as usize;
+        take_bytes(contents, &mut pos, key_len)?;
+        let suites_len = read_u16(contents, &mut pos)? as usize;
+        take_bytes(contents, &mut pos, suites_len)?;
+        take_bytes(contents, &mut pos, 1)?; // maximum_name_length
+        let name_len = take_bytes(contents, &mut pos, 1)?[0] as usize;
+        let name = take_bytes(contents, &mut pos, name_len)?;
+        let ext_len = read_u16(contents, &mut pos)? as usize;
+        if pos.checked_add(ext_len)? != contents.len() {
+            return None;
+        }
+        valid_public_name(name)
+    })();
+    if rustls_name.is_some() {
+        return rustls_name;
+    }
+
+    // Older draft-13 layout.
+    let mut pos = 0usize;
+    (|| {
+        take_bytes(contents, &mut pos, 2)?; // kem_id
+        take_bytes(contents, &mut pos, 2)?; // kdf_id
+        take_bytes(contents, &mut pos, 2)?; // aead_id
+        let key_len = read_u16(contents, &mut pos)? as usize;
+        take_bytes(contents, &mut pos, key_len)?;
+        let name_len = read_u16(contents, &mut pos)? as usize;
+        let name = take_bytes(contents, &mut pos, name_len)?;
+        take_bytes(contents, &mut pos, 1)?; // maximum_name_length
+        let ext_len = read_u16(contents, &mut pos)? as usize;
+        if pos.checked_add(ext_len)? != contents.len() {
+            return None;
+        }
+        valid_public_name(name)
+    })()
+}
+
+/// The public_name of every config in an ECHConfigList, or None if the list
+/// cannot be fully parsed.
+#[allow(dead_code)]
+pub(crate) fn ech_public_names(list: &[u8]) -> Option<Vec<String>> {
+    let mut pos = 0usize;
+    let list_len = read_u16(list, &mut pos)? as usize;
+    let list_end = pos.checked_add(list_len)?;
+    if list_end > list.len() {
+        return None;
+    }
+
+    let mut names = Vec::new();
+    while pos < list_end {
+        read_u16(list, &mut pos)?; // version
+        let config_len = read_u16(list, &mut pos)? as usize;
+        let config_end = pos.checked_add(config_len)?;
+        if config_end > list_end {
+            return None;
+        }
+        names.push(parse_ech_public_name(&list[pos..config_end])?);
+        pos = config_end;
+    }
+    if names.is_empty() {
+        None
+    } else {
+        Some(names)
+    }
+}
+
+fn normalized_ech_name(name: &str) -> String {
+    name.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// True when every config in the list covers the configured upstream name.
+/// A mixed list is refused: rustls is free to select any compatible config.
+#[allow(dead_code)]
+pub(crate) fn ech_public_name_matches(list: &[u8], server_name: &str) -> bool {
+    let expected = normalized_ech_name(server_name);
+    if expected.is_empty() {
+        return false;
+    }
+    ech_public_names(list)
+        .map(|names| {
+            names
+                .iter()
+                .all(|name| normalized_ech_name(name) == expected)
+        })
+        .unwrap_or(false)
+}
+
+/// Thread-safe cache of extracted ECH configurations.
 #[derive(Debug, Clone, Default)]
 pub struct EchConfigCache {
     inner: Arc<RwLock<HashMap<String, Vec<u8>>>>,
@@ -105,9 +198,7 @@ impl EchConfigCache {
         }
     }
 
-    /// Test-only seeding that bypasses the validate-inside check in
-    /// `insert`. The hardening stays intact — this exists so a flush test can
-    /// observe a non-empty cache without shipping a real ECHConfigList.
+    /// Test-only seeding bypassing validation in `insert`.
     #[cfg(test)]
     pub(crate) fn insert_for_test(&self, k: String, v: Vec<u8>) {
         if let Ok(mut g) = self.inner.write() {
@@ -123,8 +214,7 @@ impl EchConfigCache {
         self.len() == 0
     }
 
-    /// W6-01: the ECH config cache was previously only ever evicted by size,
-    /// so an operator flush left it entirely intact.
+    /// Removes all cached configurations.
     pub fn clear(&self) {
         if let Ok(mut g) = self.inner.write() {
             g.clear();
@@ -135,9 +225,7 @@ impl EchConfigCache {
         if domain.len() > 253 || ech_config.len() > 4096 {
             return;
         }
-        // Hardening: validate-inside — only parseable configs enter the cache,
-        // so no future caller can poison it with unchecked bytes (doh.rs also
-        // pre-validates; defense in depth).
+        // Validate here so no caller can cache unchecked bytes.
         if rustls::client::EchConfig::new(
             ech_config.clone().into(),
             rustls::crypto::aws_lc_rs::hpke::ALL_SUPPORTED_SUITES,
@@ -147,7 +235,6 @@ impl EchConfigCache {
             return;
         }
         if let Ok(mut guard) = self.inner.write() {
-            // bound memory: simple eviction when too many domains
             if guard.len() >= 1024 {
                 guard.clear();
             }
@@ -161,16 +248,12 @@ impl EchConfigCache {
     }
 }
 
-/// Fetches the ECHConfigList for `host` through our own DoH path (Type 65
-/// HTTPS query) and returns the raw config-list bytes ready for
-/// `rustls::client::EchConfig::new`. Follows one alias-mode hop; never
-/// panics; None when unpublished, unparseable, or unreachable.
+/// Fetches an ECHConfigList for `host` via HTTPS DoH, following one alias hop.
 pub async fn fetch_echconfig_list(
     host: &str,
     resolver: &crate::dns::doh::DoHResolver,
 ) -> Option<Vec<u8>> {
     use hickory_proto::op::{Message, MessageType, OpCode, Query};
-    use hickory_proto::rr::rdata::svcb::{SvcParamKey, SvcParamValue};
     use hickory_proto::rr::{RData, RecordType};
 
     let clean = host.trim().trim_end_matches('.');
@@ -182,9 +265,9 @@ pub async fn fetch_echconfig_list(
     if name.is_root() {
         return None;
     }
-    // at most one alias-mode hop, then stop
     for _ in 0..2 {
-        let mut msg = Message::new(query_id(), MessageType::Query, OpCode::Query);
+        let id = query_id()?;
+        let mut msg = Message::new(id, MessageType::Query, OpCode::Query);
         msg.metadata.recursion_desired = true;
         msg.add_query(Query::query(name.clone(), RecordType::HTTPS));
         let wire = msg.to_vec().ok()?;
@@ -197,7 +280,7 @@ pub async fn fetch_echconfig_list(
         if let Some(hit) = echconfig_from_records(&records, &name) {
             return Some(hit);
         }
-        // alias mode (priority 0): continue at the target name once
+        // Priority 0 signals alias mode; follow its target once.
         let mut alias: Option<Name> = None;
         for rec in &records {
             let (priority, target) = match &rec.data {
@@ -218,8 +301,7 @@ pub async fn fetch_echconfig_list(
     None
 }
 
-/// Pure extraction: ECHConfigList from owner-matching HTTPS/SVCB records
-/// only (never a stranger zone's config). Offline-testable.
+/// Extracts ECHConfigList from owner-matching HTTPS/SVCB records only.
 fn echconfig_from_records(records: &[&Record], owner: &Name) -> Option<Vec<u8>> {
     use hickory_proto::rr::rdata::svcb::{SvcParamKey, SvcParamValue};
     use hickory_proto::rr::RData;
@@ -244,10 +326,15 @@ fn echconfig_from_records(records: &[&Record], owner: &Name) -> Option<Vec<u8>> 
     }
     None
 }
-/// Hardening note (ex-ECH-TXID): query IDs come from the shared OS-CSPRNG
-/// helper so upstream observers cannot predict them.
-fn query_id() -> u16 {
-    super::secure_query_id()
+/// Query IDs come from the shared CSPRNG helper so they stay unpredictable.
+/// A CSPRNG failure yields the reserved invalid ID; never send it.
+fn query_id() -> Option<u16> {
+    let id = super::secure_query_id();
+    if super::query_id_is_usable(id) {
+        Some(id)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -272,7 +359,9 @@ mod tests {
     #[test]
     fn test_ech_dns_parsing_and_caching() {
         let cache = EchConfigCache::new();
-        let domain = "cloudflare.com";
+        // The real blob's public_name is cloudflare-ech.com; a config for a
+        // different cover name must be refused.
+        let domain = "cloudflare-ech.com";
 
         let mut rdata = Vec::new();
         rdata.extend_from_slice(&1u16.to_be_bytes()); // SvcPriority
@@ -290,7 +379,9 @@ mod tests {
         // valid vector is a real-world ECHConfigList (crypto.cloudflare.com).
         let blob = valid_ech_blob();
         cache.insert(domain.to_string(), blob.clone());
-        assert_eq!(cache.get(domain), Some(blob));
+        assert_eq!(cache.get(domain), Some(blob.clone()));
+        cache.insert("cloudflare-dns.com".to_string(), blob);
+        assert!(cache.get("cloudflare-dns.com").is_some());
         cache.insert("junk.example".to_string(), vec![0x00, 0x01, 0x02, 0x03]);
         assert_eq!(cache.get("junk.example"), None);
         assert_eq!(cache.get("unknown.com"), None);
@@ -377,6 +468,61 @@ mod tests {
         let rec2 = Record::from_rdata(owner.clone(), 300, RData::HTTPS(HTTPS(bare)));
         let refs2 = vec![&rec2];
         assert_eq!(echconfig_from_records(&refs2, &owner), None);
+    }
+
+    fn ech_list_with_public_names(names: &[&str]) -> Vec<u8> {
+        let mut configs = Vec::new();
+        for name in names {
+            let mut contents = Vec::new();
+            contents.push(0xA0); // key_config_id
+            contents.extend_from_slice(&32u16.to_be_bytes()); // kem_id: X25519
+            contents.extend_from_slice(&32u16.to_be_bytes()); // public key length
+            contents.extend_from_slice(&[0x7Fu8; 32]);
+            contents.extend_from_slice(&4u16.to_be_bytes()); // cipher suites length
+            contents.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+            contents.push(0); // maximum_name_length
+            contents.push(name.len() as u8);
+            contents.extend_from_slice(name.as_bytes());
+            contents.extend_from_slice(&0u16.to_be_bytes()); // extensions
+
+            configs.extend_from_slice(&0xFE0Du16.to_be_bytes());
+            configs.extend_from_slice(&(contents.len() as u16).to_be_bytes());
+            configs.extend_from_slice(&contents);
+        }
+        let mut list = Vec::new();
+        list.extend_from_slice(&(configs.len() as u16).to_be_bytes());
+        list.extend_from_slice(&configs);
+        list
+    }
+
+    #[test]
+    fn test_ech_public_name_match_ignores_case_and_trailing_dot() {
+        let blob = valid_ech_blob();
+        assert_eq!(ech_public_names(&blob), Some(vec!["cloudflare-ech.com".into()]));
+        assert!(ech_public_name_matches(&blob, "CLOUDFlare-ECH.com."));
+        assert!(ech_public_name_matches(&blob, "cloudflare-ech.com"));
+        assert!(!ech_public_name_matches(&blob, "cloudflare-dns.com"));
+        assert!(!ech_public_name_matches(&blob, ""));
+        assert!(!ech_public_name_matches(&blob, "bad name"));
+    }
+
+    #[test]
+    fn test_mixed_or_unparseable_ech_config_list_is_refused() {
+        let matching = ech_list_with_public_names(&["good.example"]);
+        assert!(ech_public_name_matches(&matching, "GOOD.EXAMPLE."));
+
+        // rustls may select any compatible config in the list, so one
+        // mismatched public_name is enough to refuse the whole list.
+        let mixed = ech_list_with_public_names(&["good.example", "evil.example"]);
+        assert_eq!(
+            ech_public_names(&mixed),
+            Some(vec!["good.example".into(), "evil.example".into()])
+        );
+        assert!(!ech_public_name_matches(&mixed, "good.example"));
+
+        let mut truncated = matching.clone();
+        truncated.truncate(truncated.len() - 1);
+        assert!(!ech_public_name_matches(&truncated, "good.example"));
     }
 
     /// Live measurement: which DoH hosts publish ECHConfigs.

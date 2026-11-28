@@ -45,6 +45,13 @@ fn asm_include_args_under(root: &Path) -> Vec<String> {
 }
 
 fn main() {
+    // eBPF bytecode is Linux-only. Windows uses the WinDivert backend instead,
+    // so there is nothing to compile here.
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") {
+        println!("cargo:rerun-if-changed=build.rs");
+        return;
+    }
+
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let bpf_src = PathBuf::from("bpf/sockops.bpf.c");
     let bpf_out = out_dir.join("sockops.bpf.o");
@@ -53,6 +60,7 @@ fn main() {
     println!("cargo:rerun-if-changed=bpf/include/bpf_helpers.h");
     println!("cargo:rerun-if-changed=bpf/include/bpf_endian.h");
     println!("cargo:rerun-if-env-changed=CC");
+    println!("cargo:rerun-if-env-changed=ALBUS_ALLOW_UNVERIFIED_BPF_OBJECT");
 
     let mut cmd = Command::new(clang_binary());
     cmd.args(["-target", "bpf", "-O2", "-g", "-Wall", "-Werror"]);
@@ -74,11 +82,23 @@ fn main() {
             );
         }
         _ => {
-            // If clang isn't available or fails, check if a pre-compiled bpf.o is present in bpf/
+            // If clang isn't available or fails, a checked-in bpf.o is only usable
+            // with an explicit owner opt-in: its contents are not verified here.
             let fallback = PathBuf::from("bpf/sockops.bpf.o");
             if fallback.exists() {
+                let opted_in = matches!(
+                    env::var("ALBUS_ALLOW_UNVERIFIED_BPF_OBJECT").as_deref(),
+                    Ok("1")
+                );
+                if !opted_in {
+                    panic!(
+                        "Failed to compile eBPF bytecode; bpf/sockops.bpf.o is an unverified \
+                         fallback. Rebuild with clang, or set \
+                         ALBUS_ALLOW_UNVERIFIED_BPF_OBJECT=1 to explicitly allow it."
+                    );
+                }
                 eprintln!(
-                    "warning: clang failed, using stale fallback bpf/sockops.bpf.o — verify hash before release"
+                    "warning: clang failed, using stale UNVERIFIED fallback bpf/sockops.bpf.o — verify hash before release"
                 );
                 println!(
                     "cargo:rustc-env=ALBUS_BPF_BYTECODE={}",

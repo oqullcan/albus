@@ -1,10 +1,10 @@
-//! stack-allocated packet serialization and rfc 1071 internet checksum calculation.
+//! stack-allocated packet serialization and rfc 1071 checksums.
 
 use super::types::ConnInfo;
 
 pub const MAX_PACKET_LEN: usize = 512;
 
-// fixed-size stack buffer eliminating heap allocation overhead during packet synthesis
+// fixed-size buffer avoids heap allocation during packet synthesis
 #[derive(Clone, Copy)]
 pub struct StackPacket {
     buf: [u8; MAX_PACKET_LEN],
@@ -51,7 +51,6 @@ impl std::ops::Deref for StackPacket {
     }
 }
 
-// accumulates 16-bit word summation over byte slice for rfc 1071 checksum
 #[inline]
 pub fn checksum_partial(data: &[u8], mut sum: u32) -> u32 {
     let (chunks, rem) = data.as_chunks::<2>();
@@ -66,7 +65,6 @@ pub fn checksum_partial(data: &[u8], mut sum: u32) -> u32 {
     sum
 }
 
-// folds 32-bit accumulated carry bits into 16-bit one's complement
 #[inline]
 pub fn checksum_finalize(mut sum: u32) -> u16 {
     while (sum >> 16) != 0 {
@@ -75,14 +73,12 @@ pub fn checksum_finalize(mut sum: u32) -> u16 {
     !(sum as u16)
 }
 
-// computes complete rfc 1071 internet checksum across contiguous byte slice
 #[inline]
 pub fn checksum(data: &[u8]) -> u16 {
     let sum = checksum_partial(data, 0);
     checksum_finalize(sum)
 }
 
-// serializes ipv4 or ipv6 header and tcp segment directly into pre-allocated stack buffer
 pub fn build_packet_stack_opts(
     conn: &ConnInfo,
     payload: &[u8],
@@ -101,7 +97,6 @@ pub fn build_packet_stack_opts(
                 return pkt;
             }
 
-            // 1. construct ipv6 header (rfc 8200)
             let mut ip6_hdr = [0u8; 40];
             ip6_hdr[0] = 0x60; // version 6, traffic class 0
             let payload_len = (tcp_hdr_len + payload.len()) as u16;
@@ -113,7 +108,6 @@ pub fn build_packet_stack_opts(
 
             pkt.buf[0..40].copy_from_slice(&ip6_hdr);
 
-            // 2. construct tcp header (rfc 793)
             let mut tcp_hdr = [0u8; 20];
             tcp_hdr[0..2].copy_from_slice(&conn.src_port.to_be_bytes());
             tcp_hdr[2..4].copy_from_slice(&conn.dst_port.to_be_bytes());
@@ -124,7 +118,6 @@ pub fn build_packet_stack_opts(
             let window_size: u16 = 502;
             tcp_hdr[14..16].copy_from_slice(&window_size.to_be_bytes());
 
-            // 3. compute tcp checksum over ipv6 pseudo-header (rfc 8200 section 8.1)
             let mut pseudo_sum: u32 = 0;
             pseudo_sum = checksum_partial(&src6.octets(), pseudo_sum);
             pseudo_sum = checksum_partial(&dst6.octets(), pseudo_sum);
@@ -161,7 +154,6 @@ pub fn build_packet_stack_opts(
                 return pkt;
             }
 
-            // 1. construct ipv4 header (rfc 791)
             let mut ip_hdr = [0u8; 20];
             ip_hdr[0] = 0x45; // version 4, internet header length 5 (20 bytes)
             ip_hdr[1] = 0x00; // differentiated services code point / ecn
@@ -182,7 +174,6 @@ pub fn build_packet_stack_opts(
 
             pkt.buf[0..20].copy_from_slice(&ip_hdr);
 
-            // 2. construct tcp header (rfc 793)
             let mut tcp_hdr = [0u8; 20];
             tcp_hdr[0..2].copy_from_slice(&conn.src_port.to_be_bytes());
             tcp_hdr[2..4].copy_from_slice(&conn.dst_port.to_be_bytes());
@@ -195,7 +186,6 @@ pub fn build_packet_stack_opts(
             tcp_hdr[18] = 0; // urgent pointer
             tcp_hdr[19] = 0;
 
-            // 3. compute tcp checksum over pseudo-header + tcp header + payload
             let tcp_seg_len = (tcp_hdr_len + payload.len()) as u16;
             let mut pseudo_sum: u32 = 0;
             pseudo_sum = checksum_partial(&src4.octets(), pseudo_sum);
@@ -216,7 +206,6 @@ pub fn build_packet_stack_opts(
 
             pkt.buf[20..40].copy_from_slice(&tcp_hdr);
 
-            // 4. append transport layer payload
             let payload_end = 40 + payload.len();
             pkt.buf[40..payload_end].copy_from_slice(payload);
             pkt.len = payload_end;

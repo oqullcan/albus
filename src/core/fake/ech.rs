@@ -1,12 +1,10 @@
-//! draft-ietf-tls-esni / encrypted client hello (ech) extension parser and detector.
+//! encrypted client hello (ech) extension detector.
 
 pub const TLS_EXT_ECH_STANDARD: u16 = 0xfe0d;
 pub const TLS_EXT_ECH_DRAFT: u16 = 0xfe08;
 pub const TLS_EXT_ECH_GREASE: u16 = 0x550d;
 
-// inspects raw tls record byte slice to detect presence of ech extension blocks
 pub fn has_ech_extension(data: &[u8]) -> bool {
-    // 1. verify record layer encapsulation
     if data.len() < 5 || data[0] != 0x16 {
         return false;
     }
@@ -17,7 +15,6 @@ pub fn has_ech_extension(data: &[u8]) -> bool {
     }
     let hs = &data[5..5 + record_len];
 
-    // 2. verify handshake message type (0x01 client_hello)
     if hs.len() < 4 || hs[0] != 0x01 {
         return false;
     }
@@ -33,28 +30,24 @@ pub fn has_ech_extension(data: &[u8]) -> bool {
     }
     let mut pos = 34; // skip client version (2) + random (32)
 
-    // skip legacy session id vector
     if pos >= body.len() {
         return false;
     }
     let session_id_len = body[pos] as usize;
     pos += 1 + session_id_len;
 
-    // skip cipher suites vector
     if pos + 2 > body.len() {
         return false;
     }
     let cipher_suites_len = ((body[pos] as usize) << 8) | (body[pos + 1] as usize);
     pos += 2 + cipher_suites_len;
 
-    // skip compression methods vector
     if pos >= body.len() {
         return false;
     }
     let compression_len = body[pos] as usize;
     pos += 1 + compression_len;
 
-    // parse extensions block length
     if pos + 2 > body.len() {
         return false;
     }
@@ -66,7 +59,6 @@ pub fn has_ech_extension(data: &[u8]) -> bool {
     }
     let mut exts = &body[pos..pos + extensions_len];
 
-    // iterate through extension type-length-value records
     while exts.len() >= 4 {
         let ext_type = ((exts[0] as u16) << 8) | (exts[1] as u16);
         let ext_len = ((exts[2] as usize) << 8) | (exts[3] as usize);

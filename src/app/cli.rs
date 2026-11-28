@@ -1,31 +1,25 @@
-//! command-line interface definition and argument parsing using clap derive macros.
+//! Command-line definition (clap derive).
 
 use clap::{Args, Parser, Subcommand};
 
-// FP-08: fail fast at the CLI boundary too (Config::validate remains the
-// single source of truth; these mirror its restore_* bounds).
+/// Parses `restore_after_bytes`, rejecting values too small to be useful.
 fn parse_restore_after_bytes(s: &str) -> Result<u32, String> {
     let v: u32 = s
         .parse()
         .map_err(|_| format!("invalid restore_after_bytes {}", s))?;
     if v < 64 {
-        return Err(format!(
-            "invalid restore_after_bytes {} (expected >= 64)",
-            v
-        ));
+        return Err(format!("invalid restore_after_bytes {} (expected >= 64)", s));
     }
     Ok(v)
 }
 
+/// Parses `restore_mss`: 0 means auto (1460), otherwise 64..=1460.
 fn parse_restore_mss(s: &str) -> Result<u16, String> {
     let v: u16 = s
         .parse()
         .map_err(|_| format!("invalid restore_mss {}", s))?;
     if v != 0 && (v < 64 || v > 1460) {
-        return Err(format!(
-            "invalid restore_mss {} (expected 0 or 64..=1460)",
-            v
-        ));
+        return Err(format!("invalid restore_mss {} (expected 0 or 64..=1460)", s));
     }
     Ok(v)
 }
@@ -34,37 +28,37 @@ fn parse_restore_mss(s: &str) -> Result<u16, String> {
 #[command(
     name = "albus",
     author = "oqullcan",
-    version = "2.2.0",
-    about = "ebpf sock_ops tcp mss fragmentation and doh proxy engine",
-    long_about = "albus is a kernel-level network utility utilizing ebpf sock_ops and encrypted doh to bypass deep packet inspection."
+    version = "2.3.0",
+    about = "TCP MSS fragmentation and DoH proxy (eBPF on Linux, WinDivert on Windows)",
+    long_about = "albus is a kernel-level DPI bypass tool with a local validating DoH resolver.",
+    subcommand_required = true,
+    arg_required_else_help = true
 )]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Commands>,
-
-    #[command(flatten)]
-    pub run_args: RunArgs,
 }
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum Commands {
-    // start packet desynchronization and dns engine in foreground
+    /// Run the engine in the foreground.
     Run(RunArgs),
 
-    // background systemd service management commands
+    /// Manage the background service.
     Service(ServiceArgs),
 
-    // interactive terminal monitor displaying flow telemetry
+    /// Show the live telemetry panel or follow the service log.
     Monitor,
 
-    // inspect or update persistent json configuration
+    /// Inspect or update persistent configuration.
     Config(ConfigArgs),
 
-    // inspect kernel ebpf capabilities and systemd state
+    /// Show platform and engine status.
     Status(StatusArgs),
 
-    // cleanup firewall rules and restore original resolv.conf
+    /// Restore DNS and firewall state after a crash.
     Cleanup,
+
 }
 
 #[derive(Args, Debug, Clone)]
@@ -75,16 +69,116 @@ pub struct ConfigArgs {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum ConfigCommands {
-    // print active configuration parameters in formatted json
+    /// Print the active configuration as JSON.
     Get,
 
-    // update configuration values and persist to disk
-    Set(RunArgs),
+    /// Update configuration values and persist them.
+    Set(ConfigSetArgs),
+}
+
+/// Optional fields keep unsupplied settings intact on `config set`.
+#[derive(Args, Debug, Clone, Default)]
+pub struct ConfigSetArgs {
+    /// TTL for injected decoy packets.
+    #[arg(long)]
+    pub fake_ttl: Option<u8>,
+
+    /// Custom decoy SNI.
+    #[arg(long)]
+    pub fake_sni: Option<String>,
+
+    /// Corrupt decoy TCP checksums.
+    #[arg(long, action = clap::ArgAction::Set)]
+    pub fake_bad_checksum: Option<bool>,
+
+    /// Enable hop-distance TTL estimation.
+    #[arg(long, action = clap::ArgAction::Set)]
+    pub auto_ttl: Option<bool>,
+
+    /// Lower TTL bound.
+    #[arg(long)]
+    pub min_ttl: Option<u8>,
+
+    /// Upper TTL bound.
+    #[arg(long)]
+    pub max_ttl: Option<u8>,
+
+    /// Run a local DoH listener.
+    #[arg(long, action = clap::ArgAction::Set)]
+    pub doh: Option<bool>,
+
+    /// Upstream preset or https:// URL.
+    #[arg(long)]
+    pub doh_upstream: Option<String>,
+
+    /// Comma-separated bootstrap IPv4 addresses.
+    #[arg(long = "doh-bootstrap-ips", alias = "doh-bootstrap", value_delimiter = ',', value_parser = parse_optional_ipv4)]
+    pub doh_bootstrap_ips: Option<Vec<std::net::Ipv4Addr>>,
+
+    /// Validate DNSSEC locally.
+    #[arg(long, action = clap::ArgAction::Set)]
+    pub dnssec: Option<bool>,
+
+    /// Drop outbound UDP/443.
+    #[arg(long, action = clap::ArgAction::Set)]
+    pub block_quic: Option<bool>,
+
+    /// Drop WebRTC STUN traffic.
+    #[arg(long, action = clap::ArgAction::Set)]
+    pub block_stun: Option<bool>,
+
+    /// Drop non-loopback plaintext DNS.
+    #[arg(long, action = clap::ArgAction::Set)]
+    pub kill_switch: Option<bool>,
+
+    /// Fail-closed web traffic drop.
+    #[arg(long, action = clap::ArgAction::Set)]
+    pub network_lockdown: Option<bool>,
+
+    /// Filter AAAA queries.
+    #[arg(long, action = clap::ArgAction::Set)]
+    pub block_ipv6: Option<bool>,
+
+    /// Initial TCP MSS.
+    #[arg(long)]
+    pub mss: Option<u16>,
+
+    /// Jitter floor for MSS.
+    #[arg(long)]
+    pub min_mss: Option<u16>,
+
+    /// Bytes before restoring native MSS.
+    #[arg(long, value_parser = parse_restore_after_bytes)]
+    pub restore_after_bytes: Option<u32>,
+
+    /// MSS after restoration.
+    #[arg(long, value_parser = parse_restore_mss)]
+    pub restore_mss: Option<u16>,
+
+    /// Comma-separated target ports.
+    #[arg(long, value_delimiter = ',')]
+    pub ports: Option<Vec<u16>>,
+
+    /// cgroup v2 path.
+    #[arg(long)]
+    pub cgroup: Option<String>,
+
+    /// Offer post-quantum key exchange.
+    #[arg(long, action = clap::ArgAction::Set)]
+    pub pqc: Option<bool>,
+
+    /// Keep state out of persistent storage.
+    #[arg(long, action = clap::ArgAction::Set)]
+    pub ram_only: Option<bool>,
+
+    /// Enable debug logging.
+    #[arg(short, long, action = clap::ArgAction::Set)]
+    pub verbose: Option<bool>,
 }
 
 #[derive(Args, Debug, Clone)]
 pub struct StatusArgs {
-    // emit structured json payload formatted for status bars
+    /// Emit a JSON payload for status bars.
     #[arg(long, default_value_t = false)]
     pub json: bool,
 }
@@ -97,140 +191,331 @@ pub struct ServiceArgs {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum ServiceCommands {
-    // install systemd unit and enable multi-user startup
+    /// Install the service unit.
     Install(RunArgs),
 
-    // stop and remove systemd service unit
+    /// Remove the service unit.
     Uninstall,
 
-    // start background systemd service
+    /// Start the background service.
     Start,
 
-    // stop active background systemd service
+    /// Stop the background service.
     Stop,
 
-    // restart systemd service to reload parameters
-    Restart,
-
-    // reload systemd service configuration live via SIGHUP
-    Reload,
-
-    // print systemd service operational status
-    Status,
-
-    // stream service journal logs to stdout
-    Logs,
 }
 
+/// Fields are `Option` so an absent flag is distinguishable from a supplied
+/// default. That is what lets a `run` override reach the Config without
+/// silently resetting a persisted policy to CLI defaults.
 #[derive(Args, Debug, Clone)]
 pub struct RunArgs {
-    // path to explicit configuration json file
+    /// Load an explicit configuration file.
     #[arg(short, long)]
     pub config: Option<String>,
 
-    // fallback time-to-live for fake packet injection
-    #[arg(long, default_value_t = 8)]
-    pub fake_ttl: u8,
+    /// TTL for injected decoy packets.
+    #[arg(long)]
+    pub fake_ttl: Option<u8>,
 
-    // custom server name indication string for fake clienthello
+    /// Custom decoy SNI (default: rotating pool).
     #[arg(long)]
     pub fake_sni: Option<String>,
 
-    // inject invalid tcp checksums (0xdead) to deceive stateful middleboxes
-    #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
-    pub fake_bad_checksum: bool,
+    /// Corrupt decoy TCP checksums with 0xDEAD.
+    #[arg(long, action = clap::ArgAction::Set)]
+    pub fake_bad_checksum: Option<bool>,
 
-    // hop-distance ttl heuristic and ttl optimization (conservative constant
-    // until true path probing lands; see measure_hop_distance)
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-    pub auto_ttl: bool,
+    /// Enable hop-distance TTL estimation.
+    #[arg(long, action = clap::ArgAction::Set)]
+    pub auto_ttl: Option<bool>,
 
-    // minimum ttl boundary clamp for auto-ttl estimation
-    #[arg(long, default_value_t = 3)]
-    pub min_ttl: u8,
+    /// Lower bound for TTL estimation.
+    #[arg(long)]
+    pub min_ttl: Option<u8>,
 
-    // maximum ttl boundary clamp for auto-ttl estimation
-    #[arg(long, default_value_t = 12)]
-    pub max_ttl: u8,
+    /// Upper bound for TTL estimation.
+    #[arg(long)]
+    pub max_ttl: Option<u8>,
 
-    // enable local dns-over-https proxy listener on 127.0.0.1:53
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-    pub doh: bool,
+    /// Run a local DoH listener on 127.0.0.1:53.
+    #[arg(long, action = clap::ArgAction::Set)]
+    pub doh: Option<bool>,
 
-    // upstream doh resolver preset or explicit https url
-    #[arg(long, default_value = "quad9")]
-    pub doh_upstream: String,
+    /// Upstream preset or an https:// URL.
+    #[arg(long)]
+    pub doh_upstream: Option<String>,
 
-    // bootstrap ipv4 endpoints for custom doh domains
+    /// Comma-separated bootstrap IPv4 addresses for custom DoH hosts.
     #[arg(long = "doh-bootstrap-ips", alias = "doh-bootstrap", value_delimiter = ',', value_parser = parse_optional_ipv4)]
-    pub doh_bootstrap_ips: Vec<std::net::Ipv4Addr>,
+    pub doh_bootstrap_ips: Option<Vec<std::net::Ipv4Addr>>,
 
-    // enforce dnssec do-bit and ad flag validation on doh queries
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-    pub dnssec: bool,
+    /// Validate DNSSEC chains locally.
+    #[arg(long, action = clap::ArgAction::Set)]
+    pub dnssec: Option<bool>,
 
-    // drop outgoing udp 443 traffic to force browser tcp fallback
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-    pub block_quic: bool,
+    /// Drop outbound UDP/443 to force TCP fallback.
+    #[arg(long, action = clap::ArgAction::Set)]
+    pub block_quic: Option<bool>,
 
-    // drop outgoing webrtc stun traffic (udp 3478, 5349) to prevent ip leaks
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-    pub block_stun: bool,
+    /// Drop WebRTC STUN traffic (UDP 3478/5349).
+    #[arg(long, action = clap::ArgAction::Set)]
+    pub block_stun: Option<bool>,
 
-    // activate strict dns kill-switch blocking all non-loopback plaintext dns queries
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-    pub kill_switch: bool,
+    /// Drop non-loopback plaintext DNS.
+    #[arg(long, action = clap::ArgAction::Set)]
+    pub kill_switch: Option<bool>,
 
-    // activate fail-closed network lockdown blocking outbound http/https if ebpf fails
-    #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
-    pub network_lockdown: bool,
+    /// Fail-closed: drop web traffic if the engine is unavailable.
+    #[arg(long, action = clap::ArgAction::Set)]
+    pub network_lockdown: Option<bool>,
 
-    // filter aaaa queries to prevent unfragmented ipv6 bypass leaks
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-    pub block_ipv6: bool,
+    /// Filter AAAA queries to prevent IPv6 bypass.
+    #[arg(long, action = clap::ArgAction::Set)]
+    pub block_ipv6: Option<bool>,
 
-    // tcp max segment size clamp for tls clienthello fragmentation
-    #[arg(long, default_value_t = 88)]
-    pub mss: u16,
+    /// Initial TCP MSS (keep >= 350 on Windows).
+    #[arg(long)]
+    pub mss: Option<u16>,
 
-    // minimum tcp mss clamp for jitter randomization (must stay within 32..=mss)
-    #[arg(long, default_value_t = 64)]
-    pub min_mss: u16,
+    /// Jitter floor for MSS randomization.
+    #[arg(long)]
+    pub min_mss: Option<u16>,
 
-    // transmitted byte threshold before restoring native line-rate mss
-    #[arg(long, default_value_t = 600, value_parser = parse_restore_after_bytes)]
-    pub restore_after_bytes: u32,
+    /// Outbound bytes before restoring native MSS.
+    #[arg(long, value_parser = parse_restore_after_bytes)]
+    pub restore_after_bytes: Option<u32>,
 
-    // target mss value upon restoration (0 = 1460 auto)
-    #[arg(long, default_value_t = 0, value_parser = parse_restore_mss)]
-    pub restore_mss: u16,
+    /// MSS after restoration (0 = 1460).
+    #[arg(long, value_parser = parse_restore_mss)]
+    pub restore_mss: Option<u16>,
 
-    // target destination ports for ebpf sock_ops attachment
-    #[arg(long, value_delimiter = ',', default_value = "443")]
-    pub ports: Vec<u16>,
+    /// Comma-separated target ports.
+    #[arg(long, value_delimiter = ',')]
+    pub ports: Option<Vec<u16>>,
 
-    // cgroup v2 unified hierarchy mount path
-    #[arg(long, default_value = "/sys/fs/cgroup")]
-    pub cgroup: String,
+    /// cgroup v2 path (Linux only, ignored on Windows).
+    #[arg(long)]
+    pub cgroup: Option<String>,
 
-    // offer post-quantum cryptography (ml-kem / kyber768 hybrid key exchange) where negotiated
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-    pub pqc: bool,
+    /// Offer post-quantum key exchange where supported.
+    #[arg(long, action = clap::ArgAction::Set)]
+    pub pqc: Option<bool>,
 
-    // enforce volatile only-ram execution and isolate state in tmpfs (/run)
-    #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
-    pub ram_only: bool,
+    /// Keep volatile state out of persistent storage.
+    #[arg(long, action = clap::ArgAction::Set)]
+    pub ram_only: Option<bool>,
 
-    // enable verbose debug logging in tracing subscriber
-    #[arg(short, long, default_value_t = false)]
-    pub verbose: bool,
+    /// Enable debug logging.
+    #[arg(short, long, action = clap::ArgAction::Set)]
+    pub verbose: Option<bool>,
 }
 
-// parses comma-separated ipv4 addresses for custom doh bootstrapping
+impl RunArgs {
+    /// Applies only the flags the caller actually supplied. Absent flags keep
+    /// the loaded config (or built-in default) value, so `albus run` never
+    /// downgrades a persisted fail-closed policy. `Config::validate()` is the
+    /// single bounds gate and must be called after this method.
+    pub fn apply_overrides(&self, cfg: &mut crate::app::config::Config) {
+        macro_rules! set_if {
+            ($field:ident, $value:expr) => {
+                if let Some(v) = $value {
+                    cfg.$field = v;
+                }
+            };
+        }
+        set_if!(mss, self.mss);
+        set_if!(min_mss, self.min_mss);
+        set_if!(restore_mss, self.restore_mss);
+        set_if!(restore_after_bytes, self.restore_after_bytes);
+        set_if!(ports, self.ports.clone());
+        if let Some(ref v) = self.cgroup {
+            cfg.cgroup_path = v.clone();
+        }
+        set_if!(fake_ttl, self.fake_ttl);
+        if let Some(ref v) = self.fake_sni {
+            cfg.fake_sni = Some(v.clone());
+        }
+        set_if!(fake_bad_checksum, self.fake_bad_checksum);
+        set_if!(auto_ttl, self.auto_ttl);
+        set_if!(min_ttl, self.min_ttl);
+        set_if!(max_ttl, self.max_ttl);
+        set_if!(doh_enabled, self.doh);
+        if let Some(ref v) = self.doh_upstream {
+            cfg.doh_upstream = v.clone();
+        }
+        set_if!(doh_bootstrap_ips, self.doh_bootstrap_ips.clone());
+        set_if!(block_quic, self.block_quic);
+        set_if!(block_stun, self.block_stun);
+        set_if!(kill_switch, self.kill_switch);
+        set_if!(network_lockdown, self.network_lockdown);
+        set_if!(block_ipv6, self.block_ipv6);
+        set_if!(dnssec, self.dnssec);
+        set_if!(pqc, self.pqc);
+        set_if!(ram_only, self.ram_only);
+        set_if!(verbose, self.verbose);
+    }
+
+    /// The supplied flags rendered as CLI tokens. Service installers (which
+    /// bake flags into ExecStart/ImagePath) must propagate these so a restart
+    /// keeps the same policy; install code lives outside this file.
+    pub fn explicit_flags(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        macro_rules! push {
+            ($flag:literal, $value:expr) => {
+                if let Some(v) = $value {
+                    out.push($flag.to_string());
+                    out.push(v.to_string());
+                }
+            };
+        }
+        if let Some(ref v) = self.config {
+            out.push("--config".to_string());
+            out.push(v.clone());
+        }
+        push!("--fake-ttl", self.fake_ttl);
+        if let Some(ref v) = self.fake_sni {
+            out.push("--fake-sni".to_string());
+            out.push(v.clone());
+        }
+        push!("--fake-bad-checksum", self.fake_bad_checksum);
+        push!("--auto-ttl", self.auto_ttl);
+        push!("--min-ttl", self.min_ttl);
+        push!("--max-ttl", self.max_ttl);
+        push!("--doh", self.doh);
+        if let Some(ref v) = self.doh_upstream {
+            out.push("--doh-upstream".to_string());
+            out.push(v.clone());
+        }
+        if let Some(ref v) = self.doh_bootstrap_ips {
+            out.push("--doh-bootstrap-ips".to_string());
+            out.push(
+                v.iter()
+                    .map(|ip| ip.to_string())
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+        }
+        push!("--dnssec", self.dnssec);
+        push!("--block-quic", self.block_quic);
+        push!("--block-stun", self.block_stun);
+        push!("--kill-switch", self.kill_switch);
+        push!("--network-lockdown", self.network_lockdown);
+        push!("--block-ipv6", self.block_ipv6);
+        push!("--mss", self.mss);
+        push!("--min-mss", self.min_mss);
+        push!("--restore-after-bytes", self.restore_after_bytes);
+        push!("--restore-mss", self.restore_mss);
+        if let Some(ref v) = self.ports {
+            out.push("--ports".to_string());
+            out.push(
+                v.iter()
+                    .map(|p| p.to_string())
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+        }
+        if let Some(ref v) = self.cgroup {
+            out.push("--cgroup".to_string());
+            out.push(v.clone());
+        }
+        push!("--pqc", self.pqc);
+        push!("--ram-only", self.ram_only);
+        push!("--verbose", self.verbose);
+        out
+    }
+}
+
+/// Parses one comma-separated bootstrap IPv4 address.
 fn parse_optional_ipv4(s: &str) -> Result<std::net::Ipv4Addr, String> {
     let trimmed = s.trim();
     if trimmed.is_empty() {
         return Err("empty ip string".to_string());
     }
     trimmed.parse().map_err(|e| format!("{}", e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    fn run_args(tokens: &[&str]) -> RunArgs {
+        match Cli::parse_from(tokens).command {
+            Some(Commands::Run(args)) => args,
+            other => panic!("expected run subcommand, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn explicit_run_flags_reach_config_and_validate() {
+        let args = run_args(&[
+            "albus",
+            "run",
+            "--network-lockdown",
+            "true",
+            "--mss",
+            "500",
+            "--doh",
+            "false",
+        ]);
+        let mut cfg = crate::app::config::Config::default();
+        let before = serde_json::to_string(&cfg).unwrap();
+        args.apply_overrides(&mut cfg);
+        assert!(cfg.network_lockdown, "--network-lockdown must reach Config");
+        assert_eq!(cfg.mss, 500, "--mss must reach Config");
+        assert!(!cfg.doh_enabled, "--doh must reach Config");
+        assert!(
+            cfg.kill_switch && cfg.block_ipv6 && cfg.dnssec,
+            "unsupplied flags must keep their previous values"
+        );
+        // validate() is the single bounds gate for the merged result.
+        assert!(cfg.validate().is_ok());
+        assert_ne!(before, serde_json::to_string(&cfg).unwrap());
+    }
+
+    #[test]
+    fn absent_run_flags_preserve_loaded_values() {
+        let args = run_args(&["albus", "run"]);
+        let mut cfg = crate::app::config::Config::default();
+        cfg.mss = 420;
+        cfg.network_lockdown = true;
+        cfg.fake_sni = Some("example.com".to_string());
+        let before = serde_json::to_string(&cfg).unwrap();
+        args.apply_overrides(&mut cfg);
+        assert_eq!(before, serde_json::to_string(&cfg).unwrap());
+    }
+
+    #[test]
+    fn explicit_flags_roundtrip_for_service_propagation() {
+        let args = run_args(&[
+            "albus",
+            "run",
+            "--mss",
+            "500",
+            "--network-lockdown",
+            "true",
+            "--ports",
+            "443,8443",
+            "--doh-bootstrap-ips",
+            "9.9.9.9,1.1.1.1",
+        ]);
+        let tokens = args.explicit_flags();
+        let mut owned: Vec<String> = vec!["albus".to_string(), "run".to_string()];
+        owned.extend(tokens);
+        let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let replayed = run_args(&refs);
+        let mut a = crate::app::config::Config::default();
+        let mut b = crate::app::config::Config::default();
+        args.apply_overrides(&mut a);
+        replayed.apply_overrides(&mut b);
+        assert_eq!(
+            serde_json::to_string(&a).unwrap(),
+            serde_json::to_string(&b).unwrap(),
+            "service-installed flags must reproduce the interactive policy"
+        );
+        assert_eq!(a.mss, 500);
+        assert_eq!(a.ports, vec![443, 8443]);
+        assert_eq!(a.network_lockdown, true);
+    }
 }

@@ -2,7 +2,6 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-// 4-tuple connection metadata with sequence and acknowledgment numbers supporting IPv4 and IPv6
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConnInfo {
     pub src_ip: IpAddr,
@@ -14,7 +13,6 @@ pub struct ConnInfo {
 }
 
 impl ConnInfo {
-    // constructs connection metadata for ipv4 endpoints
     pub fn new_v4(
         src_ip: Ipv4Addr,
         dst_ip: Ipv4Addr,
@@ -33,7 +31,6 @@ impl ConnInfo {
         }
     }
 
-    // constructs connection metadata for ipv6 endpoints
     pub fn new_v6(
         src_ip: Ipv6Addr,
         dst_ip: Ipv6Addr,

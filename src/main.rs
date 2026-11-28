@@ -2,7 +2,8 @@
 
 use albus::app::cli::{Cli, Commands, ConfigCommands, RunArgs};
 use albus::app::config::Config;
-use albus::app::{monitor, service};
+use albus::app::monitor;
+use albus::app::service;
 use albus::core::ebpf::is_root;
 use albus::core::engine::Engine;
 use albus::core::firewall;
@@ -13,16 +14,44 @@ use tracing_subscriber::FmtSubscriber;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    // parse command line arguments via clap derive parser
+    albus::output::init();
+
+    // Must run before clap parses arguments.
+    #[cfg(windows)]
+    if std::env::args().nth(1).as_deref() == Some(albus::app::service::SERVICE_FLAG) {
+        // The service BinaryPathName may carry explicit run flags after
+        // `--service`; parse them through the same clap definition as the
+        // foreground CLI so the installed service honours operator settings.
+        let mut argv = vec!["albus".to_string(), "run".to_string()];
+        argv.extend(std::env::args().skip(2));
+        let run_args = match Cli::try_parse_from(argv) {
+            Ok(Cli { command: Some(Commands::Run(args)), .. }) => args,
+            // An argument-free parse yields the canonical RunArgs defaults.
+            Ok(_) => match Cli::try_parse_from(["albus", "run"]) {
+                Ok(Cli { command: Some(Commands::Run(args)), .. }) => args,
+                _ => unreachable!("clap run subcommand must parse"),
+            },
+            Err(e) => {
+                eprintln!("invalid service arguments: {e}");
+                std::process::exit(2);
+            }
+        };
+        albus::app::service::service_main(run_args);
+    }
+
     let cli = Cli::parse();
 
+    // Guard: only the foreground engine may restore DNS/firewall state.
+    #[cfg(windows)]
+    if matches!(&cli.command, Some(Commands::Run(_)) | None) {
+        albus::platform::windows::console::install_console_handler();
+    }
+
     match cli.command {
-        // query kernel capabilities and service state
         Some(Commands::Status(status_args)) => {
             albus::app::status::handle_status_command(status_args.json);
             Ok(())
         }
-        // persistent configuration inspection and modification
         Some(Commands::Config(config_args)) => {
             match config_args.command {
                 Some(ConfigCommands::Get) => {
@@ -33,66 +62,86 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 }
                 Some(ConfigCommands::Set(args)) => {
                     let mut cfg = Config::load_or_default();
-                    // update runtime tuning parameters
-                    cfg.mss = args.mss;
-                    cfg.min_mss = args.min_mss;
-                    cfg.restore_mss = args.restore_mss;
-                    cfg.restore_after_bytes = args.restore_after_bytes;
-                    cfg.ports = args.ports;
-                    cfg.cgroup_path = args.cgroup;
-                    cfg.fake_ttl = args.fake_ttl;
-                    cfg.fake_sni = args.fake_sni;
-                    cfg.fake_bad_checksum = args.fake_bad_checksum;
-                    cfg.auto_ttl = args.auto_ttl;
-                    cfg.min_ttl = args.min_ttl;
-                    cfg.max_ttl = args.max_ttl;
-                    cfg.doh_enabled = args.doh;
-                    cfg.doh_upstream = args.doh_upstream;
-                    cfg.doh_bootstrap_ips = args.doh_bootstrap_ips;
-                    cfg.block_quic = args.block_quic;
-                    cfg.block_stun = args.block_stun;
-                    cfg.kill_switch = args.kill_switch;
-                    cfg.network_lockdown = args.network_lockdown;
-                    cfg.block_ipv6 = args.block_ipv6;
-                    cfg.dnssec = args.dnssec;
-                    cfg.pqc = args.pqc;
-                    cfg.ram_only = args.ram_only;
-                    cfg.verbose = args.verbose;
+                    // Only overwrite fields the caller actually supplied.
+                    macro_rules! set_if {
+                        ($field:ident, $value:expr) => {
+                            if let Some(v) = $value {
+                                cfg.$field = v;
+                            }
+                        };
+                    }
+                    set_if!(mss, args.mss);
+                    set_if!(min_mss, args.min_mss);
+                    set_if!(restore_mss, args.restore_mss);
+                    set_if!(restore_after_bytes, args.restore_after_bytes);
+                    set_if!(ports, args.ports);
+                    set_if!(cgroup_path, args.cgroup);
+                    set_if!(fake_ttl, args.fake_ttl);
+                    if args.fake_sni.is_some() {
+                        cfg.fake_sni = args.fake_sni.clone();
+                    }
+                    set_if!(fake_bad_checksum, args.fake_bad_checksum);
+                    set_if!(auto_ttl, args.auto_ttl);
+                    set_if!(min_ttl, args.min_ttl);
+                    set_if!(max_ttl, args.max_ttl);
+                    set_if!(doh_enabled, args.doh);
+                    set_if!(doh_upstream, args.doh_upstream);
+                    set_if!(doh_bootstrap_ips, args.doh_bootstrap_ips);
+                    set_if!(block_quic, args.block_quic);
+                    set_if!(block_stun, args.block_stun);
+                    set_if!(kill_switch, args.kill_switch);
+                    set_if!(network_lockdown, args.network_lockdown);
+                    set_if!(block_ipv6, args.block_ipv6);
+                    set_if!(dnssec, args.dnssec);
+                    set_if!(pqc, args.pqc);
+                    set_if!(ram_only, args.ram_only);
+                    set_if!(verbose, args.verbose);
                     cfg.validate()?;
 
                     let path = Config::default_config_path();
                     cfg.save_to_file(&path)?;
                     if cfg.ram_only {
-                        println!(
-                            "albus configuration saved to volatile ram storage ({})",
+                        albus::output::ok(&format!(
+                            "configuration saved (volatile): {}",
                             Config::volatile_config_path().display()
-                        );
+                        ));
                     } else {
-                        println!("albus configuration saved to {}", path.display());
+                        albus::output::ok(&format!("configuration saved: {}", path.display()));
                     }
 
-                    // if background daemon is actively running, notify it via SIGHUP to apply maps live.
-                    // NOTE: SIGHUP only hot-reloads eBPF maps; firewall/DNS changes need restart.
-                    // Only attempt the privileged signal as root: as an unprivileged user,
-                    // `systemctl kill` would pop a polkit prompt on every save, so skip it.
                     if is_root() {
-                        let is_active = albus::app::service::systemctl()
-                            .args(["is-active", "--quiet", "albus.service"])
-                            .status()
-                            .map(|s| s.success())
-                            .unwrap_or(false);
-                        if is_active {
-                            let _ = albus::app::service::systemctl()
-                                .args(["kill", "-s", "HUP", "albus.service"])
-                                .status();
-                            println!(
-                                "live configuration reloaded into running albus daemon (SIGHUP)"
-                            );
+                        #[cfg(unix)]
+                        {
+                            let is_active = albus::app::service::systemctl()
+                                .args(["is-active", "--quiet", "albus.service"])
+                                .status()
+                                .map(|s| s.success())
+                                .unwrap_or(false);
+                            if is_active {
+                                let _ = albus::app::service::systemctl()
+                                    .args(["kill", "-s", "HUP", "albus.service"])
+                                    .status();
+                                albus::output::ok("configuration reloaded (SIGHUP)");
+                            }
+                        }
+                        #[cfg(windows)]
+                        {
+                            // Windows has no SIGHUP; injector options require a restart.
+                            if matches!(
+                                albus::app::service::query_state(),
+                                Ok(albus::app::service::ServiceState::Running)
+                            ) {
+                                if let Err(e) =
+                                    albus::output::spinner("restarting service", albus::app::service::restart)
+                                {
+                                    albus::output::err(&format!("service restart failed: {}", e));
+                                }
+                            } else {
+                                albus::output::info("restart `albus run` or `albus service start` to apply");
+                            }
                         }
                     } else {
-                        println!(
-                            "saved (unprivileged): restart albus.service to apply to the running daemon"
-                        );
+                        albus::output::info("restart the daemon to apply");
                     }
 
                     Ok(())
@@ -105,27 +154,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 }
             }
         }
-        // background systemd service daemon control
         Some(Commands::Service(service_args)) => {
             service::handle_service_command(service_args.command)
         }
-        // interactive curses-style terminal monitor
         Some(Commands::Monitor) => monitor::run_monitor(),
-        // crash recovery: restore system resolv.conf and iptables state
         Some(Commands::Cleanup) => {
             if !is_root() {
-                eprintln!("albus cleanup requires root privileges — please run with sudo");
+                #[cfg(unix)]
+                albus::output::err("cleanup requires root — run with sudo");
+                #[cfg(windows)]
+                albus::output::err("cleanup requires Administrator — run elevated");
                 return Ok(());
             }
-            println!("albus cleanup");
-            // W1-01: this is `ExecStopPost=+/usr/local/bin/albus cleanup`, i.e.
-            // the crash-recovery path. It used to call four revert helpers that
-            // returned nothing and then print "cleanup complete" unconditionally
-            // — so a host left with stranded fail-closed DROP rules (or a
-            // resolv.conf still pinned to a dead loopback listener) was reported
-            // as recovered. systemd runs this with a '+' prefix, so its exit
-            // status is the only signal the unit gets; a truthful non-zero exit
-            // is what turns a silent degradation into a visible one.
+            albus::output::rule("albus cleanup");
             let mut failed: Vec<String> = Vec::new();
             let fw_steps: [(&str, firewall::FwCount); 4] = [
                 ("unblock_quic", firewall::unblock_quic()),
@@ -138,47 +179,60 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             ];
             for (name, r) in fw_steps {
                 match r {
-                    Ok(n) => println!("  {}: removed {} rule(s)", name, n),
+                    Ok(n) => albus::output::ok(&format!("{}: removed {} rule(s)", name, n)),
                     Err(e) => failed.push(format!("{} ({})", name, e)),
                 }
             }
             match dns::cleanup_system_dns() {
-                Ok(true) => {
-                    println!("  system DNS restored");
-                }
-                Ok(false) => {
-                    println!("  no albus DNS markers found; resolver left untouched");
-                }
+                Ok(true) => albus::output::ok("system DNS restored"),
+                Ok(false) => albus::output::info("no albus DNS markers; resolver untouched"),
                 Err(e) => failed.push(format!("DNS restore ({})", e)),
             }
             if failed.is_empty() {
-                println!("cleanup complete — system DNS and firewall rules restored");
+                albus::output::ok("cleanup complete");
                 Ok(())
             } else {
-                eprintln!(
-                    "cleanup INCOMPLETE — these steps did not verify: {}. \
-                     Residual rules may still block outbound traffic and \
-                     /etc/resolv.conf may still point at a dead listener; \
-                     inspect `iptables -S OUTPUT | grep albus` and /etc/resolv.conf.",
-                    failed.join(", ")
-                );
+                #[cfg(unix)]
+                albus::output::err(&format!("cleanup incomplete: {}", failed.join(", ")));
+                #[cfg(windows)]
+                albus::output::err(&format!("cleanup incomplete: {}", failed.join(", ")));
                 Err(format!("cleanup incomplete: {}", failed.join("; ")).into())
             }
         }
-        // start packet fragmentation and desync engine
         Some(Commands::Run(args)) => run_engine(args).await,
-        None => run_engine(cli.run_args).await,
+        None => Err("a subcommand is required (try `albus run`)".into()),
     }
 }
 
+/// Loads the file/default config and applies only explicitly supplied `run`
+/// flags. `Config::validate()` stays the single bounds gate; absent flags leave
+/// the loaded (or built-in default) value intact.
+fn prepare_config(args: &RunArgs) -> Result<Config, Box<dyn std::error::Error + Send + Sync>> {
+    let mut cfg = if let Some(ref path) = args.config {
+        Config::load_from_file_root_checked(path)?
+    } else {
+        Config::load_or_default()
+    };
+    args.apply_overrides(&mut cfg);
+    cfg.validate()?;
+    Ok(cfg)
+}
+
 async fn run_engine(args: RunArgs) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let level = if args.verbose {
+    #[cfg(windows)]
+    if matches!(
+        albus::app::service::query_state(),
+        Ok(albus::app::service::ServiceState::Running)
+            | Ok(albus::app::service::ServiceState::StartPending)
+    ) {
+        return Err("albus service is running and owns the DNS listener; run 'albus service stop' before 'albus run'".into());
+    }
+    let level = if args.verbose.unwrap_or(false) {
         Level::DEBUG
     } else {
         Level::INFO
     };
 
-    // initialize structured tracing subscriber
     let subscriber = FmtSubscriber::builder()
         .with_max_level(level)
         .with_target(false)
@@ -187,15 +241,70 @@ async fn run_engine(args: RunArgs) -> Result<(), Box<dyn std::error::Error + Sen
 
     let _ = tracing::subscriber::set_global_default(subscriber);
 
-    // load persistent configuration from json path or default hierarchy
-    let cfg = if let Some(ref path) = args.config {
-        Config::load_from_file_root_checked(path)?
-    } else {
-        Config::load_or_default()
-    };
-    cfg.validate()?;
+    let cfg = prepare_config(&args)?;
 
-    // instantiate and run async event loop
     let mut engine = Engine::new(cfg)?;
     engine.run().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    fn write_config(path: &std::path::Path, cfg: &Config) {
+        std::fs::write(path, serde_json::to_string(cfg).unwrap()).unwrap();
+    }
+
+    fn run_args_with(path: &std::path::Path, extra: &[&str]) -> RunArgs {
+        let path_str = path.to_str().expect("temp path must be UTF-8");
+        let mut tokens = vec!["albus", "run", "--config", path_str];
+        tokens.extend_from_slice(extra);
+        match Cli::parse_from(tokens).command {
+            Some(Commands::Run(args)) => args,
+            other => panic!("expected run subcommand, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn explicit_run_flags_reach_the_engine_config() {
+        let dir = std::env::temp_dir().join(format!("albus_main_flags_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let mut base = Config::default();
+        base.mss = 350;
+        base.network_lockdown = false;
+        write_config(&path, &base);
+
+        let args = run_args_with(&path, &["--mss", "500", "--network-lockdown", "true"]);
+        let cfg = prepare_config(&args).unwrap();
+        assert_eq!(cfg.mss, 500);
+        assert!(cfg.network_lockdown);
+        assert!(cfg.doh_enabled, "unsupplied flags must keep the file's value");
+
+        // The on-disk config is never mutated by a per-run override.
+        let on_disk = Config::load_from_file(&path).unwrap();
+        assert_eq!(on_disk.mss, 350);
+        assert!(!on_disk.network_lockdown);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn absent_run_flags_preserve_file_config() {
+        let dir = std::env::temp_dir().join(format!("albus_main_no_flags_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let mut base = Config::default();
+        base.mss = 420;
+        base.network_lockdown = true;
+        write_config(&path, &base);
+
+        let args = run_args_with(&path, &[]);
+        let cfg = prepare_config(&args).unwrap();
+        assert_eq!(
+            serde_json::to_string(&cfg).unwrap(),
+            serde_json::to_string(&base).unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
