@@ -123,11 +123,17 @@ jobs:
         shell: bash
         run: |
           cargo build --release --locked
-          sudo timeout 20s ./target/release/albus run --ports 443 > /tmp/albus-kernel.log 2>&1 &
+          # --doh false avoids binding 127.0.0.1:53, which systemd-resolved
+          # may already own on the runner; eBPF load/attach still happens.
+          sudo timeout 20s ./target/release/albus run --ports 443 --doh false > /tmp/albus-kernel.log 2>&1 &
           engine=$!
+          trap 'sudo kill "$engine" 2>/dev/null || true' EXIT
           sleep 10
-          sudo bpftool prog show | grep -q albus_sockops
-          found=$?
-          sudo kill "$engine" 2>/dev/null || true
+          sudo bpftool prog show > /tmp/progs.txt 2>&1 || true
+          cat /tmp/progs.txt
+          if grep -q albus_sockops /tmp/progs.txt; then
+            cat /tmp/albus-kernel.log
+            exit 0
+          fi
           cat /tmp/albus-kernel.log
-          exit "$found"
+          exit 1
