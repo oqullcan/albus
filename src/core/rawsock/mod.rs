@@ -11,7 +11,6 @@ use std::io::{Error, Result};
 #[cfg(unix)]
 use std::os::raw::c_int;
 
-
 #[cfg(unix)]
 pub struct RawSocket {
     fd: c_int,

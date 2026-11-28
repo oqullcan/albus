@@ -327,9 +327,15 @@ mod tests {
         // A mapped or NAT64-translated IPv6 address reduces to the embedded
         // Ipv4Addr before it reaches the probe, so the equivalent range checks
         // must still refuse it.
-        for mapped in ["::ffff:127.0.0.1", "::ffff:10.0.0.1", "::ffff:169.254.169.254"] {
+        for mapped in [
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+            "::ffff:169.254.169.254",
+        ] {
             let v6: std::net::Ipv6Addr = mapped.parse().unwrap();
-            let v4 = v6.to_ipv4().expect("mapped address must convert to Ipv4Addr");
+            let v4 = v6
+                .to_ipv4()
+                .expect("mapped address must convert to Ipv4Addr");
             assert!(
                 !is_public_probe_destination(v4),
                 "mapped equivalent {mapped} (-> {v4}) must be rejected"

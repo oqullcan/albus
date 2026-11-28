@@ -293,7 +293,8 @@ fn print_lines<R: BufRead>(reader: &mut R) -> std::io::Result<()> {
         if reader.read_line(&mut line)? == 0 {
             break;
         }
-        let capped = truncate_utf8_bytes(line.trim_end_matches(['\r', '\n']), MAX_JOURNAL_LINE_BYTES);
+        let capped =
+            truncate_utf8_bytes(line.trim_end_matches(['\r', '\n']), MAX_JOURNAL_LINE_BYTES);
         writeln!(out, "{}", strip_ansi(capped))?;
     }
     out.flush()
@@ -394,7 +395,16 @@ mod log_injection_tests {
             .collect();
         assert_eq!(
             args,
-            vec!["-u", "albus.service", "-f", "-n", "30", "--no-pager", "-o", "cat"]
+            vec![
+                "-u",
+                "albus.service",
+                "-f",
+                "-n",
+                "30",
+                "--no-pager",
+                "-o",
+                "cat"
+            ]
         );
     }
 

@@ -618,7 +618,10 @@ mod map_handle_lifecycle_tests {
         assert!(m.map_handles.is_some(), "precondition: published");
 
         let result: Result<(), io::Error> = m.finish_start_after_commit(|| {
-            Err(io::Error::new(io::ErrorKind::PermissionDenied, "synthetic raw socket failure"))
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "synthetic raw socket failure",
+            ))
         });
         assert!(result.is_err(), "the post-commit failure must surface");
         assert!(

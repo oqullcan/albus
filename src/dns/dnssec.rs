@@ -1057,7 +1057,6 @@ impl Default for DnssecValidator {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1729,13 +1728,11 @@ mod delegation_denial_tests {
             "an SOA must never authenticate an insecure delegation"
         );
         // Positive control: a genuine NSEC is still recognised as a denial.
-        assert!(
-            nsec_shape(
-                &[nsec("example.com.", "aaa.com.", &[RecordType::NS])],
-                RecordType::DS
-            )
-            .is_some()
-        );
+        assert!(nsec_shape(
+            &[nsec("example.com.", "aaa.com.", &[RecordType::NS])],
+            RecordType::DS
+        )
+        .is_some());
     }
 
     /// Build a genuinely signed NSEC denial under a key the test controls.

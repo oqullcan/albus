@@ -25,10 +25,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let mut argv = vec!["albus".to_string(), "run".to_string()];
         argv.extend(std::env::args().skip(2));
         let run_args = match Cli::try_parse_from(argv) {
-            Ok(Cli { command: Some(Commands::Run(args)), .. }) => args,
+            Ok(Cli {
+                command: Some(Commands::Run(args)),
+                ..
+            }) => args,
             // An argument-free parse yields the canonical RunArgs defaults.
             Ok(_) => match Cli::try_parse_from(["albus", "run"]) {
-                Ok(Cli { command: Some(Commands::Run(args)), .. }) => args,
+                Ok(Cli {
+                    command: Some(Commands::Run(args)),
+                    ..
+                }) => args,
                 _ => unreachable!("clap run subcommand must parse"),
             },
             Err(e) => {
@@ -131,13 +137,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                                 albus::app::service::query_state(),
                                 Ok(albus::app::service::ServiceState::Running)
                             ) {
-                                if let Err(e) =
-                                    albus::output::spinner("restarting service", albus::app::service::restart)
-                                {
+                                if let Err(e) = albus::output::spinner(
+                                    "restarting service",
+                                    albus::app::service::restart,
+                                ) {
                                     albus::output::err(&format!("service restart failed: {}", e));
                                 }
                             } else {
-                                albus::output::info("restart `albus run` or `albus service start` to apply");
+                                albus::output::info(
+                                    "restart `albus run` or `albus service start` to apply",
+                                );
                             }
                         }
                     } else {
@@ -280,7 +289,10 @@ mod tests {
         let cfg = prepare_config(&args).unwrap();
         assert_eq!(cfg.mss, 500);
         assert!(cfg.network_lockdown);
-        assert!(cfg.doh_enabled, "unsupplied flags must keep the file's value");
+        assert!(
+            cfg.doh_enabled,
+            "unsupplied flags must keep the file's value"
+        );
 
         // The on-disk config is never mutated by a per-run override.
         let on_disk = Config::load_from_file(&path).unwrap();

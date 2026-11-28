@@ -958,7 +958,10 @@ fn safe_read<P: AsRef<Path>>(path: P) -> std::io::Result<String> {
         {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
-                format!("security violation: writable config directory at {}", p.display()),
+                format!(
+                    "security violation: writable config directory at {}",
+                    p.display()
+                ),
             ));
         }
     }
@@ -1107,9 +1110,7 @@ impl Config {
         }
         #[cfg(windows)]
         if self.mss < 350 || self.min_mss < 350 {
-            tracing::warn!(
-                "Windows MSS below 350 is known to stall GitHub handshakes; use >= 350"
-            );
+            tracing::warn!("Windows MSS below 350 is known to stall GitHub handshakes; use >= 350");
         }
         if self.min_mss > self.mss {
             return Err(format!("min_mss {} > mss {}", self.min_mss, self.mss).into());
@@ -1476,7 +1477,6 @@ impl Config {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1586,9 +1586,7 @@ mod tests {
     #[test]
     fn test_bootstrap_ip_count_is_bounded() {
         let mut cfg = Config::default();
-        cfg.doh_bootstrap_ips = (0..64)
-            .map(|i| Ipv4Addr::new(1, 1, i as u8, 1))
-            .collect();
+        cfg.doh_bootstrap_ips = (0..64).map(|i| Ipv4Addr::new(1, 1, i as u8, 1)).collect();
         assert!(
             cfg.validate().is_ok(),
             "64 distinct bootstrap IPs must fit the BPF exclude map"
@@ -1645,7 +1643,10 @@ mod tests {
         cfg.doh_upstream = "https://cloudflare-dns.com/dns-query".to_string();
         assert!(cfg.validate().is_ok());
         cfg.doh_upstream = "quad9, https://dns.example/dns-query".to_string();
-        assert!(cfg.validate().is_ok(), "a comma-separated mix must stay valid");
+        assert!(
+            cfg.validate().is_ok(),
+            "a comma-separated mix must stay valid"
+        );
 
         for bad in [
             "http://dns.example/dns-query",
@@ -1664,7 +1665,10 @@ mod tests {
         }
 
         cfg.doh_upstream = "quad9,http://dns.example/dns-query".to_string();
-        assert!(cfg.validate().is_err(), "one bad entry rejects the whole CSV");
+        assert!(
+            cfg.validate().is_err(),
+            "one bad entry rejects the whole CSV"
+        );
 
         cfg.doh_upstream = format!("https://example.com/{}", "a".repeat(1024));
         assert_eq!(
@@ -1842,7 +1846,6 @@ mod config_load_failure_tests {
             }
         }
     }
-
 }
 
 #[cfg(all(test, unix))]
@@ -1881,10 +1884,8 @@ mod sudo_identity_tests {
     fn with_sudo_env<F: FnOnce()>(user: Option<&str>, uid: Option<&str>, gid: Option<&str>, f: F) {
         let lock = SUDO_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let names: [&'static str; 3] = ["SUDO_USER", "SUDO_UID", "SUDO_GID"];
-        let saved: Vec<(&'static str, Option<OsString>)> = names
-            .iter()
-            .map(|n| (*n, std::env::var_os(n)))
-            .collect();
+        let saved: Vec<(&'static str, Option<OsString>)> =
+            names.iter().map(|n| (*n, std::env::var_os(n))).collect();
         let _restore = EnvRestore { _lock: lock, saved };
         set_var("SUDO_USER", user.map(OsStr::new));
         set_var("SUDO_UID", uid.map(OsStr::new));
@@ -2045,7 +2046,11 @@ mod windows_security_tests {
         let file = base.join("sub").join("config.json");
         assert!(safe_write(&file, "{\"mss\": 500}").is_ok());
         assert_eq!(safe_read(&file).unwrap(), "{\"mss\": 500}");
-        assert_eq!(fs::read_dir(base.join("sub")).unwrap().count(), 1, "no temp left behind");
+        assert_eq!(
+            fs::read_dir(base.join("sub")).unwrap().count(),
+            1,
+            "no temp left behind"
+        );
 
         // A directory planted at the final path must not be clobbered.
         let dir_target = base.join("dir-target.json");
@@ -2091,7 +2096,10 @@ mod windows_security_tests {
         if std::os::windows::fs::symlink_file(&sentinel, &link).is_ok() {
             assert!(safe_write(&link, "overwrite").is_err());
             assert_eq!(fs::read_to_string(&sentinel).unwrap(), "original");
-            assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+            assert!(fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink());
             let _ = fs::remove_file(&link);
         }
         let _ = fs::remove_file(&sentinel);

@@ -638,7 +638,10 @@ mod service_account_tests {
         let good_uid = good.uid;
         assert!(good.is_usable());
         assert_eq!(accepted(&decide_service_uid(0, &good)), Some(good_uid));
-        assert_eq!(accepted(&decide_service_uid(good_uid, &good)), Some(good_uid));
+        assert_eq!(
+            accepted(&decide_service_uid(good_uid, &good)),
+            Some(good_uid)
+        );
 
         let bad = ServiceAccountCheck {
             shell_is_nologin: false,
@@ -695,7 +698,10 @@ mod service_account_tests {
     fn test_install_time_accepts_validated_account() {
         let account = ok_account();
         assert!(account.is_usable());
-        assert_eq!(accepted(&decide_service_uid(0, &account)), Some(account.uid));
+        assert_eq!(
+            accepted(&decide_service_uid(0, &account)),
+            Some(account.uid)
+        );
     }
 
     /// Regression (self-validation path): the already-running non-root `albus`
@@ -776,5 +782,4 @@ mod service_account_tests {
             None
         );
     }
-
 }

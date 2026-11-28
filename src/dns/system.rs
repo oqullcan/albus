@@ -658,11 +658,8 @@ mod resolver_exclusivity_tests {
 
         // A symlink outside /etc and /run is refused; O_NOFOLLOW alone yields ELOOP.
         let outside = dir.join("outside.conf");
-        std::fs::write(
-            &outside,
-            "# albus: DoH DNS active\nnameserver 127.0.0.1\n",
-        )
-        .expect("seed link target");
+        std::fs::write(&outside, "# albus: DoH DNS active\nnameserver 127.0.0.1\n")
+            .expect("seed link target");
         let link = dir.join("link.conf");
         symlink(&outside, &link).expect("symlink");
         assert!(
@@ -856,7 +853,6 @@ mod atomic_write_tests {
         );
         new_lines.join("\n")
     }
-
 
     /// A service-account-owned backup must not be installed by root.
     #[test]

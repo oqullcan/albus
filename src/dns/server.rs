@@ -250,10 +250,7 @@ where
     ip_queue_purge_expired(map, now);
 
     let incoming: Vec<Ipv4Addr> = ips.into_iter().collect();
-    let new_keys = incoming
-        .iter()
-        .filter(|ip| !map.contains_key(*ip))
-        .count();
+    let new_keys = incoming.iter().filter(|ip| !map.contains_key(*ip)).count();
 
     // Reserve room for every new key in one pass instead of evicting once per
     // inserted IP (a single response may carry thousands of A records).
@@ -313,7 +310,12 @@ pub(crate) fn build_shed_response(query: &[u8]) -> [u8; 12] {
     }
     // QR lives in byte 2, not byte 3. RD is taken from this query only when a
     // complete header is present; short datagrams get a synthetic header.
-    reply[2] = 0x80 | if query.len() >= 12 { query[2] & 0x01 } else { 0 };
+    reply[2] = 0x80
+        | if query.len() >= 12 {
+            query[2] & 0x01
+        } else {
+            0
+        };
     reply[3] = 0x02; // SERVFAIL
     reply[4..12].copy_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0]); // QDCOUNT=1
     reply
@@ -519,10 +521,7 @@ impl DnsServer {
                 }
             }
         });
-        *self
-            .canary_handle
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(canary_handle);
+        *self.canary_handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(canary_handle);
 
         const MAX_CONCURRENT_DNS_TASKS: usize = 512;
         let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DNS_TASKS));
@@ -537,7 +536,7 @@ impl DnsServer {
                     recv_res = socket.recv_from(&mut buf) => {
                         match recv_res {
                             Ok((len, peer_addr)) => {
-                        
+
                                 let permit = match Arc::clone(&semaphore).try_acquire_owned() {
                                     Ok(p) => p,
                                     Err(_) => {
@@ -795,12 +794,7 @@ pub fn enable_dnssec_do(query: &[u8]) -> Vec<u8> {
     let arcount = ((query[10] as u16) << 8) | (query[11] as u16);
 
     let opt_rr: [u8; 11] = [
-        0x00, 0x00, 0x29,
-        0x10, 0x00,
-        0x00,
-        0x00,
-        0x80, 0x00,
-        0x00, 0x00,
+        0x00, 0x00, 0x29, 0x10, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00,
     ];
 
     if arcount == 0 {
@@ -1155,7 +1149,6 @@ fn parse_dns_name(data: &[u8], mut pos: usize) -> Option<(String, usize)> {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1189,16 +1182,9 @@ mod tests {
     #[test]
     fn test_is_aaaa_query_and_nodata() {
         let mut query = vec![
-            0x12, 0x34,
-            0x01, 0x00,
-            0x00, 0x01,
-            0x00, 0x00,
-            0x00, 0x00,
-            0x00, 0x00,
-            0x07, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 0x03, b'c', b'o', b'm',
-            0x00,
-            0x00, 0x1C,
-            0x00, 0x01,
+            0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, b'e',
+            b'x', b'a', b'm', b'p', b'l', b'e', 0x03, b'c', b'o', b'm', 0x00, 0x00, 0x1C, 0x00,
+            0x01,
         ];
 
         assert!(is_aaaa_query(&query));
@@ -1219,14 +1205,9 @@ mod tests {
     #[test]
     fn test_enable_dnssec_do_and_ad_check() {
         let query = vec![
-            0xAB, 0xCD,
-            0x01, 0x00,
-            0x00, 0x01,
-            0x00, 0x00,
-            0x00, 0x00,
-            0x00, 0x00,
-            0x07, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 0x03, b'c', b'o', b'm', 0x00, 0x00,
-            0x01, 0x00, 0x01,
+            0xAB, 0xCD, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, b'e',
+            b'x', b'a', b'm', b'p', b'l', b'e', 0x03, b'c', b'o', b'm', 0x00, 0x00, 0x01, 0x00,
+            0x01,
         ];
 
         let dnssec_query = enable_dnssec_do(&query);
@@ -1283,12 +1264,7 @@ mod tests {
     #[test]
     fn test_dns_leak_canary_intercept() {
         let mut query = vec![
-            0xDE, 0xAD,
-            0x01, 0x00,
-            0x00, 0x01,
-            0x00, 0x00,
-            0x00, 0x00,
-            0x00, 0x00,
+            0xDE, 0xAD, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         ];
         let domain = "leak-test.albus.internal";
         for part in domain.split('.') {
@@ -1335,7 +1311,6 @@ mod tests {
 mod flush_scope_tests {
     use super::*;
 
-
     fn query_wire(name: &str, qtype: u16, txid: u16) -> Vec<u8> {
         let mut m: Vec<u8> = Vec::new();
         m.extend_from_slice(&txid.to_be_bytes());
@@ -1380,12 +1355,7 @@ mod flush_scope_tests {
         let hint_ip = Ipv4Addr::new(203, 0, 113, 7);
         {
             let mut hints = lock_ip_queue(&server.ip_queue);
-            ip_queue_insert(
-                &mut hints,
-                "flushtest.example",
-                [hint_ip],
-                Instant::now(),
-            );
+            ip_queue_insert(&mut hints, "flushtest.example", [hint_ip], Instant::now());
         }
 
         assert!(
@@ -1535,16 +1505,9 @@ mod ad_bit_authority_tests {
         use crate::dns::cache::DnsCache;
 
         let query = vec![
-            0x12, 0x34,
-            0x01, 0x00,
-            0x00, 0x01,
-            0x00, 0x00,
-            0x00, 0x00,
-            0x00, 0x00,
-            0x07, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 0x03, b'c', b'o', b'm',
-            0x00,
-            0x00, 0x01,
-            0x00, 0x01,
+            0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, b'e',
+            b'x', b'a', b'm', b'p', b'l', b'e', 0x03, b'c', b'o', b'm', 0x00, 0x00, 0x01, 0x00,
+            0x01,
         ];
         let query = enable_dnssec_do(&query);
         let cache = DnsCache::new(4);
@@ -1711,8 +1674,7 @@ mod security_regression_tests {
         let base = Instant::now();
         let mut state = HealState::new();
         for i in 0..MAX_CONSECUTIVE_HEAL_FAILURES - 1 {
-            state = apply_heal_result(&state, false, base + Duration::from_secs(u64::from(i)))
-                .0;
+            state = apply_heal_result(&state, false, base + Duration::from_secs(u64::from(i))).0;
         }
         assert!(!state.gave_up);
 

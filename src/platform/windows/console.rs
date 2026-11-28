@@ -41,7 +41,10 @@ pub fn install_console_handler() {
             //    restore-failure fail-safe (leave listener alive) is untouched.
             if !crate::platform::windows::dns::wait_for_restore(Duration::from_millis(1_500)) {
                 if let Err(e) = crate::dns::cleanup_system_dns() {
-                    eprintln!("albus: failed to restore DNS during console shutdown: {}", e);
+                    eprintln!(
+                        "albus: failed to restore DNS during console shutdown: {}",
+                        e
+                    );
                 }
             }
             return 1;

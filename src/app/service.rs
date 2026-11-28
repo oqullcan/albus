@@ -435,10 +435,7 @@ fn service_user_action(
 fn ensure_service_user() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Probe useradd only to learn whether the create path is available. A probe
     // failure must never short-circuit validation of an existing account.
-    let useradd_available = scrubbed("/usr/sbin/useradd")
-        .arg("--help")
-        .output()
-        .is_ok();
+    let useradd_available = scrubbed("/usr/sbin/useradd").arg("--help").output().is_ok();
     if !useradd_available {
         crate::output::warn("useradd unavailable; validating any existing 'albus' account only");
     }
@@ -927,8 +924,6 @@ fn stop_service() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     Ok(())
 }
 
-
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1175,11 +1170,7 @@ mod spawn_chokepoint_tests {
     /// Account-management spawns (useradd/getent/groupadd) must be scrubbed.
     #[test]
     fn test_account_management_spawns_scrub_environment() {
-        for bin in [
-            "/usr/sbin/useradd",
-            "/usr/bin/getent",
-            "/usr/sbin/groupadd",
-        ] {
+        for bin in ["/usr/sbin/useradd", "/usr/bin/getent", "/usr/sbin/groupadd"] {
             assert_scrubbed_command(&scrubbed(bin), bin);
         }
     }
@@ -1509,7 +1500,11 @@ mod service_flag_propagation_tests {
     fn no_explicit_flags_yields_plain_exec_start() {
         let cmd = build_run_command("/usr/local/bin/albus", &base_args()).expect("plain command");
         assert_eq!(cmd, "/usr/local/bin/albus run");
-        assert!(!cmd.contains("--"), "defaults must not be injected: {}", cmd);
+        assert!(
+            !cmd.contains("--"),
+            "defaults must not be injected: {}",
+            cmd
+        );
 
         let unit = build_unit_content(&cmd, "/usr/local/bin/albus cleanup");
         assert!(
@@ -1535,9 +1530,9 @@ mod service_flag_propagation_tests {
         );
 
         let unit = build_unit_content(&cmd, "/usr/local/bin/albus cleanup");
-        assert!(unit.contains(
-            "ExecStart=/usr/local/bin/albus run --network-lockdown true --mss 500\n"
-        ));
+        assert!(
+            unit.contains("ExecStart=/usr/local/bin/albus run --network-lockdown true --mss 500\n")
+        );
         assert!(!unit.contains("--network-lockdown true --mss 500\nExecStopPost"));
     }
 
@@ -1546,10 +1541,7 @@ mod service_flag_propagation_tests {
     fn typed_flag_values_are_rendered_without_quoting() {
         let mut args = base_args();
         args.ports = Some(vec![443, 8443]);
-        args.doh_bootstrap_ips = Some(vec![
-            "9.9.9.9".parse().unwrap(),
-            "1.1.1.1".parse().unwrap(),
-        ]);
+        args.doh_bootstrap_ips = Some(vec!["9.9.9.9".parse().unwrap(), "1.1.1.1".parse().unwrap()]);
         args.ram_only = Some(true);
         let cmd = build_run_command("/usr/local/bin/albus", &args).expect("typed command");
         assert_eq!(

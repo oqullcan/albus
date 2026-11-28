@@ -439,7 +439,8 @@ impl SingleDoHClient {
     /// so the probe cannot leak it in cleartext.
     fn probe_client_config(
         &self,
-    ) -> Result<std::sync::Arc<rustls::ClientConfig>, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<std::sync::Arc<rustls::ClientConfig>, Box<dyn std::error::Error + Send + Sync>>
+    {
         build_client_config(KxPolicy::PqOnly, self.ech.clone()).map(std::sync::Arc::new)
     }
 
@@ -1185,7 +1186,8 @@ mod tests {
                 // server_name_list: list_len(2), type(1), name_len(2), name
                 let name_len = u16::from_be_bytes([wire[pos + 3], wire[pos + 4]]) as usize;
                 if pos + 5 + name_len <= pos + len {
-                    return String::from_utf8_lossy(&wire[pos + 5..pos + 5 + name_len]).into_owned();
+                    return String::from_utf8_lossy(&wire[pos + 5..pos + 5 + name_len])
+                        .into_owned();
                 }
             }
             pos += len;
@@ -1413,15 +1415,9 @@ mod tests {
     async fn test_doh_quad9_live_query() {
         let resolver = DoHResolver::new("quad9", &[], true).expect("resolver init should succeed");
         let query_wire = [
-            0x12, 0x34,
-            0x01, 0x00,
-            0x00, 0x01,
-            0x00, 0x00,
-            0x00, 0x00,
-            0x00, 0x00,
-            0x07, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 0x03, b'c', b'o', b'm', 0x00, 0x00,
+            0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, b'e',
+            b'x', b'a', b'm', b'p', b'l', b'e', 0x03, b'c', b'o', b'm', 0x00, 0x00, 0x01, 0x00,
             0x01,
-            0x00, 0x01,
         ];
 
         let (response_wire, upstream_used) = resolver

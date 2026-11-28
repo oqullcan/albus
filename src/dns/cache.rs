@@ -387,8 +387,8 @@ pub(crate) fn scan_rrsig_expiration(data: &[u8]) -> RrsigScan {
         return RrsigScan::Malformed;
     }
 
-    let counts: [usize; 4] = [4, 6, 8, 10]
-        .map(|i| ((data[i] as usize) << 8) | (data[i + 1] as usize));
+    let counts: [usize; 4] =
+        [4, 6, 8, 10].map(|i| ((data[i] as usize) << 8) | (data[i + 1] as usize));
     let mut pos = 12usize;
 
     for _ in 0..counts[0] {

@@ -186,10 +186,7 @@ pub fn lockdown_remove_script() -> String {
 
 /// Installs the OS rule first and only then publishes the flag: callers can
 /// trust `network_lockdown_active()` as evidence that a real block exists.
-fn install_lockdown_with<E: FirewallExecutor + ?Sized>(
-    exec: &E,
-    flag: &AtomicBool,
-) -> FwResult {
+fn install_lockdown_with<E: FirewallExecutor + ?Sized>(exec: &E, flag: &AtomicBool) -> FwResult {
     if let Err(e) = exec.run(&lockdown_install_script()) {
         // A partially created rule must not be left behind on a failed install.
         let _ = exec.run(&lockdown_remove_script());
@@ -208,10 +205,7 @@ fn install_lockdown_with<E: FirewallExecutor + ?Sized>(
 }
 
 /// Removes the OS rule; only clears the flag when removal is confirmed.
-fn remove_lockdown_with<E: FirewallExecutor + ?Sized>(
-    exec: &E,
-    flag: &AtomicBool,
-) -> FwCount {
+fn remove_lockdown_with<E: FirewallExecutor + ?Sized>(exec: &E, flag: &AtomicBool) -> FwCount {
     if let Err(e) = exec.run(&lockdown_remove_script()) {
         return Err(FirewallError(format!(
             "could not remove the OS-enforced network lockdown rule ({}): a residual \
@@ -344,7 +338,11 @@ mod tests {
             flag.load(Ordering::Acquire),
             "a verified OS rule must publish the flag"
         );
-        assert_eq!(mock.scripts.borrow().len(), 1, "only the install script runs");
+        assert_eq!(
+            mock.scripts.borrow().len(),
+            1,
+            "only the install script runs"
+        );
     }
 
     #[test]

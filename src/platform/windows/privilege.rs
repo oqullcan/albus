@@ -1,7 +1,9 @@
 //! Windows privilege surface: elevated-token probe.
 
 use windows_sys::Win32::Foundation::HANDLE;
-use windows_sys::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+use windows_sys::Win32::Security::{
+    GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 /// Whether the current process holds an elevated (Administrator) token.

@@ -8,7 +8,10 @@ fn parse_restore_after_bytes(s: &str) -> Result<u32, String> {
         .parse()
         .map_err(|_| format!("invalid restore_after_bytes {}", s))?;
     if v < 64 {
-        return Err(format!("invalid restore_after_bytes {} (expected >= 64)", s));
+        return Err(format!(
+            "invalid restore_after_bytes {} (expected >= 64)",
+            s
+        ));
     }
     Ok(v)
 }
@@ -19,7 +22,10 @@ fn parse_restore_mss(s: &str) -> Result<u16, String> {
         .parse()
         .map_err(|_| format!("invalid restore_mss {}", s))?;
     if v != 0 && (v < 64 || v > 1460) {
-        return Err(format!("invalid restore_mss {} (expected 0 or 64..=1460)", s));
+        return Err(format!(
+            "invalid restore_mss {} (expected 0 or 64..=1460)",
+            s
+        ));
     }
     Ok(v)
 }
@@ -58,7 +64,6 @@ pub enum Commands {
 
     /// Restore DNS and firewall state after a crash.
     Cleanup,
-
 }
 
 #[derive(Args, Debug, Clone)]
@@ -202,7 +207,6 @@ pub enum ServiceCommands {
 
     /// Stop the background service.
     Stop,
-
 }
 
 /// Fields are `Option` so an absent flag is distinguishable from a supplied

@@ -557,7 +557,10 @@ mod tests {
         assert_eq!(fv.dst_port, view.dst_port);
         assert_eq!(fake.bytes[8], 5, "TTL must be lowered");
         assert_eq!(fv.payload_len, 120);
-        assert_eq!(fake.bytes[view.payload_off..view.payload_off + 120], [0x42; 120]);
+        assert_eq!(
+            fake.bytes[view.payload_off..view.payload_off + 120],
+            [0x42; 120]
+        );
         let (s, d) = ipv4_addrs(&fake.bytes, 0);
         let seg = &fake.bytes[fv.tcp_off..fv.total_len];
         let sum = sum_bytes(pseudo_sum_v4(s, d, IPPROTO_TCP, seg.len() as u16), seg);
@@ -588,12 +591,8 @@ mod tests {
         put_be16(&mut p, 4, (total - IPV6_BASE_HDR_LEN) as u16);
         p[6] = 0; // hop-by-hop options header
         p[7] = 64;
-        p[8..24].copy_from_slice(&[
-            0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
-        ]);
-        p[24..40].copy_from_slice(&[
-            0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
-        ]);
+        p[8..24].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        p[24..40].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
         // Hop-by-hop: next header TCP, length (0 + 1) * 8 = 8 bytes.
         p[IPV6_BASE_HDR_LEN] = IPPROTO_TCP;
         p[IPV6_BASE_HDR_LEN + 1] = 0;

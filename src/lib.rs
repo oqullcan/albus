@@ -1,6 +1,5 @@
 //! ebpf sock_ops kernel instrumentation and doh resolver library.
 
-
 pub mod app;
 pub mod core;
 pub mod dns;

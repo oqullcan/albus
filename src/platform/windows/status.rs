@@ -46,7 +46,10 @@ pub fn show_status() {
     kv("platform", &format!("windows/{}", std::env::consts::ARCH));
     kv("engine", "WinDivert");
     let active = status_probe();
-    kv("service", &format!("{:?}", query_state().unwrap_or(ServiceState::Unknown(0))));
+    kv(
+        "service",
+        &format!("{:?}", query_state().unwrap_or(ServiceState::Unknown(0))),
+    );
     kv_status("active", if active { "yes" } else { "no" }, active);
     if !has_service_privileges() {
         info("run elevated for accurate driver detection");
@@ -89,6 +92,9 @@ mod tests {
         assert_eq!(envs.len(), 1, "only the pinned PATH may be set: {:?}", envs);
         let (key, value) = envs[0];
         assert_eq!(key.to_str().unwrap(), "PATH");
-        assert_eq!(value.expect("PATH must have a value").to_str().unwrap(), PINNED_PATH);
+        assert_eq!(
+            value.expect("PATH must have a value").to_str().unwrap(),
+            PINNED_PATH
+        );
     }
 }

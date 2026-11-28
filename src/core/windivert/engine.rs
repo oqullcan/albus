@@ -9,9 +9,7 @@ use tracing::{debug, info, warn};
 
 use super::api::{self, Handle, WinDivertAddress};
 
-use super::packet::{
-    build_fake, clamp_mss, is_tls_client_hello, parse_tcp, parse_udp, FakePacket,
-};
+use super::packet::{build_fake, clamp_mss, is_tls_client_hello, parse_tcp, parse_udp, FakePacket};
 use crate::core::autottl::AutoTtlEstimator;
 use crate::core::firewall::{
     kill_switch_active, network_lockdown_active, quic_blocked, stun_blocked,
@@ -97,11 +95,7 @@ fn evict_flow(flows: &mut HashMap<FlowKey, FlowState>) {
 /// Record a touch of `key` at recency `tick`, evicting first when the map is at
 /// capacity. Returns the (mutable) state so callers can keep updating bytes /
 /// decoy flags exactly as before.
-fn touch_flow(
-    flows: &mut HashMap<FlowKey, FlowState>,
-    key: FlowKey,
-    tick: u64,
-) -> &mut FlowState {
+fn touch_flow(flows: &mut HashMap<FlowKey, FlowState>, key: FlowKey, tick: u64) -> &mut FlowState {
     if !flows.contains_key(&key) && flows.len() >= MAX_FLOWS {
         evict_flow(flows);
     }
@@ -116,7 +110,11 @@ fn touch_flow(
 /// counterpart of the eBPF manager's post-threshold TCP_MAXSEG restore.
 fn mss_for_flow(bytes: u64, threshold: u32, jitter_mss: u16, restore_mss: u16) -> u16 {
     if bytes >= threshold as u64 {
-        if restore_mss == 0 { 1460 } else { restore_mss }
+        if restore_mss == 0 {
+            1460
+        } else {
+            restore_mss
+        }
     } else {
         jitter_mss
     }
@@ -205,22 +203,15 @@ impl PacketManager {
     fn build_live(cfg: &PacketManagerConfig) -> LiveConfig {
         let fake_payloads: Vec<Vec<u8>> = match cfg.fake_sni.as_deref() {
             Some(sni) if !sni.is_empty() && sni != "www.google.com" => {
-                vec![crate::core::fake::clienthello::build_fake_client_hello_opts(
-                    sni, cfg.pqc,
-                )]
+                vec![crate::core::fake::clienthello::build_fake_client_hello_opts(sni, cfg.pqc)]
             }
             _ => crate::core::fake::sni::DEFAULT_DECOY_SNI_POOL
                 .iter()
-                .map(|&s| {
-                    crate::core::fake::clienthello::build_fake_client_hello_opts(s, cfg.pqc)
-                })
+                .map(|&s| crate::core::fake::clienthello::build_fake_client_hello_opts(s, cfg.pqc))
                 .collect(),
         };
-        let mut exclude_ips: HashSet<IpAddr> = cfg
-            .exclude_ips
-            .iter()
-            .map(|ip| IpAddr::V4(*ip))
-            .collect();
+        let mut exclude_ips: HashSet<IpAddr> =
+            cfg.exclude_ips.iter().map(|ip| IpAddr::V4(*ip)).collect();
         exclude_ips.extend(cfg.exclude_ips_v6.iter().map(|ip| IpAddr::V6(*ip)));
 
         LiveConfig {
@@ -323,7 +314,11 @@ impl PacketManager {
                             g.exclude_ips.clone(),
                         )
                     };
-                    let ports = live.read().expect("live config lock poisoned").ports.clone();
+                    let ports = live
+                        .read()
+                        .expect("live config lock poisoned")
+                        .ports
+                        .clone();
 
                     // Loopback is exempt so the local DoH listener can reach 127.0.0.1:53.
                     let mut drop = false;
@@ -333,7 +328,10 @@ impl PacketManager {
                                 debug!("dropping outbound UDP/443");
                                 drop = true;
                             }
-                            if outbound && stun_blocked() && (u.dst_port == 3478 || u.dst_port == 5349) {
+                            if outbound
+                                && stun_blocked()
+                                && (u.dst_port == 3478 || u.dst_port == 5349)
+                            {
                                 debug!("dropping STUN datagram");
                                 drop = true;
                             }
@@ -344,7 +342,10 @@ impl PacketManager {
                         }
                         if let Some(t) = parse_tcp(packet) {
                             if kill_switch_active()
-                                && (t.dst_port == 53 || t.src_port == 53 || t.dst_port == 853 || t.src_port == 853)
+                                && (t.dst_port == 53
+                                    || t.src_port == 53
+                                    || t.dst_port == 853
+                                    || t.src_port == 853)
                             {
                                 debug!("dropping plaintext DNS over TCP");
                                 drop = true;
@@ -369,7 +370,10 @@ impl PacketManager {
                         } else {
                             ports.contains(&t.src_port)
                         };
-                        if target_port && !excluded.contains(&t.dst_ip) && (t.is_syn() || t.is_syn_ack()) {
+                        if target_port
+                            && !excluded.contains(&t.dst_ip)
+                            && (t.is_syn() || t.is_syn_ack())
+                        {
                             // Both directions of a connection share one flow so a
                             // SYN-ACK can observe bytes recorded outbound.
                             let forward = FlowKey {
@@ -402,7 +406,10 @@ impl PacketManager {
                     let mut fake: Option<FakePacket> = None;
                     if outbound {
                         if let Some(t) = parse_tcp(packet) {
-                            if ports.contains(&t.dst_port) && !excluded.contains(&t.dst_ip) && t.payload_len > 0 {
+                            if ports.contains(&t.dst_port)
+                                && !excluded.contains(&t.dst_ip)
+                                && t.payload_len > 0
+                            {
                                 let key = FlowKey {
                                     src: t.src_ip,
                                     sport: t.src_port,
@@ -430,7 +437,8 @@ impl PacketManager {
                                     let mut dst_desc = format!("{}:{}", t.dst_ip, t.dst_port);
                                     if let (Some(server), Some(rt)) = (&dns_server, &rt) {
                                         if let IpAddr::V4(v4) = t.dst_ip {
-                                            if let Some(domain) = rt.block_on(server.pop_domain(v4)) {
+                                            if let Some(domain) = rt.block_on(server.pop_domain(v4))
+                                            {
                                                 dst_desc = format!("{}:{}", domain, t.dst_port);
                                             }
                                         }
@@ -581,7 +589,9 @@ mod tests {
     #[test]
     fn live_config_uses_exclusion_and_decoy_pool() {
         let live = PacketManager::build_live(&cfg());
-        assert!(live.exclude_ips.contains(&IpAddr::V4("9.9.9.9".parse().unwrap())));
+        assert!(live
+            .exclude_ips
+            .contains(&IpAddr::V4("9.9.9.9".parse().unwrap())));
         assert!(live.ports.contains(&443));
         assert!(!live.fake_payloads.is_empty());
         assert!(!live.bad_checksum);
@@ -674,6 +684,9 @@ mod tests {
         let mut m = PacketManager::new(cfg());
         assert!(!m.readers_complete());
         assert_eq!(m.reader_count(), 0);
-        assert!(m.reload_maps(&cfg()).is_err(), "reload before start must fail");
+        assert!(
+            m.reload_maps(&cfg()).is_err(),
+            "reload before start must fail"
+        );
     }
 }

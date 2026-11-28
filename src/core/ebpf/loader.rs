@@ -1212,7 +1212,6 @@ impl Drop for PerfReader {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1327,7 +1326,6 @@ mod perf_reader_policy_tests {
             "a single-CPU host with its one reader present is not degraded"
         );
     }
-
 }
 
 #[cfg(test)]
@@ -1431,7 +1429,6 @@ mod cgroup_open_tests {
 
         let _ = fs::remove_dir_all(&d);
     }
-
 }
 
 #[cfg(test)]
@@ -1830,7 +1827,10 @@ mod elf_hardening_tests {
         fds.insert("config_map".to_string(), 42);
         let insns = parse_elf_sockops(&e, &fds).expect("relocation should parse");
         assert_eq!(insns.len(), 1);
-        assert_eq!(insns[0].imm, 42, "linked strtab must supply the symbol name");
+        assert_eq!(
+            insns[0].imm, 42,
+            "linked strtab must supply the symbol name"
+        );
         assert_eq!(insns[0].dst_reg, BPF_PSEUDO_MAP_FD << 4);
     }
 

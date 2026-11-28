@@ -17,7 +17,7 @@ pub use features::is_root;
 #[cfg(unix)]
 pub use features::{has_service_privileges, service_uid};
 
-#[cfg(unix)]
-pub use manager::{PacketManager, PacketManagerConfig};
 #[cfg(windows)]
 pub use crate::core::windivert::engine::{PacketManager, PacketManagerConfig};
+#[cfg(unix)]
+pub use manager::{PacketManager, PacketManagerConfig};

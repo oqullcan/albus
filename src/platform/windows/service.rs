@@ -25,16 +25,16 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::System::Services::{
     ChangeServiceConfig2W, CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
-    OpenSCManagerW,
-    OpenServiceW, QueryServiceConfigW, QueryServiceObjectSecurity, QueryServiceStatusEx,
-    RegisterServiceCtrlHandlerExW, SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW,
-    SC_STATUS_PROCESS_INFO, SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_CONTROL_SHUTDOWN,
-    SERVICE_CONTROL_STOP, SC_ACTION, SC_ACTION_NONE, SC_ACTION_RESTART, SERVICE_AUTO_START,
-    SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW,
-    SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_USER_DEFINED_CONTROL,
-    SERVICE_START, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOP,
-    SERVICE_STOPPED, SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
-    SC_MANAGER_ALL_ACCESS, SERVICE_STATUS_PROCESS,
+    OpenSCManagerW, OpenServiceW, QueryServiceConfigW, QueryServiceObjectSecurity,
+    QueryServiceStatusEx, RegisterServiceCtrlHandlerExW, SetServiceStatus,
+    StartServiceCtrlDispatcherW, StartServiceW, SC_ACTION, SC_ACTION_NONE, SC_ACTION_RESTART,
+    SC_MANAGER_ALL_ACCESS, SC_STATUS_PROCESS_INFO, SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS,
+    SERVICE_AUTO_START, SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONTROL_SHUTDOWN,
+    SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW, SERVICE_QUERY_CONFIG,
+    SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START, SERVICE_START_PENDING, SERVICE_STATUS,
+    SERVICE_STATUS_HANDLE, SERVICE_STATUS_PROCESS, SERVICE_STOP, SERVICE_STOPPED,
+    SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW, SERVICE_USER_DEFINED_CONTROL,
+    SERVICE_WIN32_OWN_PROCESS,
 };
 
 const FLUSH_CACHE_CONTROL: u32 = 128;
@@ -84,7 +84,9 @@ fn service_security_descriptor() -> Result<PSECURITY_DESCRIPTOR, DynErr> {
         )
     };
     if ok == 0 || sd.is_null() {
-        return Err(failure("ConvertStringSecurityDescriptorToSecurityDescriptorW"));
+        return Err(failure(
+            "ConvertStringSecurityDescriptorToSecurityDescriptorW",
+        ));
     }
     Ok(sd)
 }
@@ -185,10 +187,7 @@ fn require_admin(action: &str) -> Result<(), DynErr> {
 }
 
 fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
-    s.as_ref()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
+    s.as_ref().encode_wide().chain(std::iter::once(0)).collect()
 }
 
 /// SCM service state, preserving unknown raw codes.
@@ -256,9 +255,7 @@ fn service(desired: u32) -> Result<ScHandle, DynErr> {
 
 fn binary_path(handle: &ScHandle) -> Result<String, DynErr> {
     let mut needed: u32 = 0;
-    let ok = unsafe {
-        QueryServiceConfigW(handle.0, std::ptr::null_mut(), 0, &mut needed)
-    };
+    let ok = unsafe { QueryServiceConfigW(handle.0, std::ptr::null_mut(), 0, &mut needed) };
     if ok != 0 || needed == 0 {
         return Err(failure("QueryServiceConfigW(size)"));
     }
@@ -276,7 +273,11 @@ fn binary_path(handle: &ScHandle) -> Result<String, DynErr> {
     if ok == 0 {
         return Err(failure("QueryServiceConfigW"));
     }
-    let cfg = unsafe { &*buf.as_ptr().cast::<windows_sys::Win32::System::Services::QUERY_SERVICE_CONFIGW>() };
+    let cfg = unsafe {
+        &*buf
+            .as_ptr()
+            .cast::<windows_sys::Win32::System::Services::QUERY_SERVICE_CONFIGW>()
+    };
     if cfg.lpBinaryPathName.is_null() {
         return Err("service has no binary path".into());
     }
@@ -312,9 +313,7 @@ fn validate_service_image(image: &Path, requested: &Path) -> Result<(), DynErr> 
     let meta = std::fs::symlink_metadata(image)
         .map_err(|e| format!("service image is missing or unreadable: {}", e))?;
     let attrs = meta.file_attributes();
-    if !meta.is_file()
-        || attrs & (0x0000_0010 | 0x0000_0400) != 0
-    {
+    if !meta.is_file() || attrs & (0x0000_0010 | 0x0000_0400) != 0 {
         return Err("service image is not a regular, non-reparse file".into());
     }
 
@@ -436,9 +435,7 @@ fn render_explicit_flags(args: &RunArgs) -> Result<String, DynErr> {
 /// caller-controlled paths never enter this string.
 fn build_binary_path(image: &Path, args: &RunArgs) -> Result<String, DynErr> {
     let image_str = image.to_string_lossy();
-    if image_str.is_empty()
-        || image_str.contains('"')
-        || image_str.chars().any(|c| c.is_control())
+    if image_str.is_empty() || image_str.contains('"') || image_str.chars().any(|c| c.is_control())
     {
         return Err("security violation: service image path contains unsafe characters".into());
     }
@@ -502,8 +499,14 @@ pub fn install(exe_path: &Path, args: &RunArgs) -> Result<(), DynErr> {
     pin_service_dacl(h)?;
     // A trailing NONE action stops endless restarts of a failing service.
     let mut actions = [
-        SC_ACTION { Type: SC_ACTION_RESTART, Delay: 1000 },
-        SC_ACTION { Type: SC_ACTION_NONE, Delay: 0 },
+        SC_ACTION {
+            Type: SC_ACTION_RESTART,
+            Delay: 1000,
+        },
+        SC_ACTION {
+            Type: SC_ACTION_NONE,
+            Delay: 0,
+        },
     ];
     let failure_actions = SERVICE_FAILURE_ACTIONSW {
         dwResetPeriod: 3600,
@@ -552,11 +555,9 @@ fn wait_for_state(target: ServiceState) -> Result<(), DynErr> {
             return Err(format!("albus service stopped while waiting for {:?}", target).into());
         }
         if start.elapsed() > STATE_POLL_TIMEOUT {
-            return Err(format!(
-                "timed out waiting for {:?} (current: {:?})",
-                target, state
-            )
-            .into());
+            return Err(
+                format!("timed out waiting for {:?} (current: {:?})", target, state).into(),
+            );
         }
         std::thread::sleep(Duration::from_millis(250));
     }
@@ -642,7 +643,6 @@ pub fn send_flush_cache() -> Result<(), DynErr> {
     }
     Ok(())
 }
-
 
 /// Stable name of a service command, used in logs and by the CLI test.
 pub(crate) fn service_command_name(cmd: &ServiceCommands) -> &'static str {
@@ -938,7 +938,10 @@ mod tests {
 
     #[test]
     fn service_commands_have_stable_names() {
-        assert_eq!(service_command_name(&ServiceCommands::Uninstall), "uninstall");
+        assert_eq!(
+            service_command_name(&ServiceCommands::Uninstall),
+            "uninstall"
+        );
         assert_eq!(service_command_name(&ServiceCommands::Start), "start");
         assert_eq!(service_command_name(&ServiceCommands::Stop), "stop");
     }
@@ -972,7 +975,7 @@ mod tests {
         assert!(SERVICE_SDDL.contains(";;;SY"));
         assert!(SERVICE_SDDL.contains(";;;BA"));
         assert!(SERVICE_SDDL.contains("CR")); // SERVICE_USER_DEFINED_CONTROL
-        // Non-admin ACEs only carry LC (SERVICE_QUERY_STATUS), never CR/WP.
+                                              // Non-admin ACEs only carry LC (SERVICE_QUERY_STATUS), never CR/WP.
         assert!(SERVICE_SDDL.contains("(A;;LC;;;IU)"));
         assert!(SERVICE_SDDL.contains("(A;;LC;;;BU)"));
         assert!(!SERVICE_SDDL.contains(";;;WD"));
@@ -1024,7 +1027,11 @@ mod tests {
         let image = pinned_install_image().expect("pinned image");
         let binary = build_binary_path(&image, &base_args()).expect("plain binary path");
         assert_eq!(binary, format!("\"{}\" --service", image.display()));
-        assert!(binary.starts_with('"'), "image must stay quoted: {}", binary);
+        assert!(
+            binary.starts_with('"'),
+            "image must stay quoted: {}",
+            binary
+        );
         assert!(binary.contains("Program Files\\albus\\albus.exe"));
         assert!(!binary.contains("--mss"), "no defaults: {}", binary);
     }
@@ -1054,10 +1061,7 @@ mod tests {
         let image = pinned_install_image().expect("pinned image");
         let mut args = base_args();
         args.ports = Some(vec![443, 8443]);
-        args.doh_bootstrap_ips = Some(vec![
-            "9.9.9.9".parse().unwrap(),
-            "1.1.1.1".parse().unwrap(),
-        ]);
+        args.doh_bootstrap_ips = Some(vec!["9.9.9.9".parse().unwrap(), "1.1.1.1".parse().unwrap()]);
         args.ram_only = Some(true);
         let binary = build_binary_path(&image, &args).expect("typed binary path");
         assert_eq!(

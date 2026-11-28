@@ -498,7 +498,10 @@ mod tests {
     #[test]
     fn test_ech_public_name_match_ignores_case_and_trailing_dot() {
         let blob = valid_ech_blob();
-        assert_eq!(ech_public_names(&blob), Some(vec!["cloudflare-ech.com".into()]));
+        assert_eq!(
+            ech_public_names(&blob),
+            Some(vec!["cloudflare-ech.com".into()])
+        );
         assert!(ech_public_name_matches(&blob, "CLOUDFlare-ECH.com."));
         assert!(ech_public_name_matches(&blob, "cloudflare-ech.com"));
         assert!(!ech_public_name_matches(&blob, "cloudflare-dns.com"));

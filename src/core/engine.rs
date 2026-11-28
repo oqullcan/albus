@@ -188,9 +188,7 @@ impl Engine {
         if !has_service_privileges() {
             #[cfg(unix)]
             {
-                return Err(
-                    "root or the albus service user required — run with sudo".into(),
-                );
+                return Err("root or the albus service user required — run with sudo".into());
             }
             #[cfg(windows)]
             {
@@ -207,7 +205,6 @@ impl Engine {
             Ok(false) => {}
             Err(e) => warn!("could not check for a stale DNS snapshot: {}", e),
         }
-
 
         if self.cfg.block_quic {
             match block_quic() {
@@ -273,7 +270,10 @@ impl Engine {
                 let complete = self.bpf_manager.readers_complete();
                 let readers = self.bpf_manager.reader_count();
                 if complete {
-                    info!(readers = readers, "{} DPI bypass engine active", ENGINE_NAME);
+                    info!(
+                        readers = readers,
+                        "{} DPI bypass engine active", ENGINE_NAME
+                    );
                 } else {
                     warn!(
                         readers = readers,
@@ -313,9 +313,7 @@ impl Engine {
                     // it installs the existing iptables DROP rules. A failure is
                     // fatal so we never signal readiness with an unenforced policy.
                     match enable_network_lockdown() {
-                        Ok(()) => info!(
-                            "fail-closed network lockdown installed; running DNS-only"
-                        ),
+                        Ok(()) => info!("fail-closed network lockdown installed; running DNS-only"),
                         Err(e) => {
                             self.cleanup_firewall_only();
                             return Err(format!(
@@ -337,7 +335,6 @@ impl Engine {
         if let Some(ready) = self.ready_tx.as_ref() {
             let _ = ready.send(true);
         }
-
 
         info!("albus is running — press Ctrl+C to stop");
 
@@ -485,9 +482,7 @@ impl Engine {
         // `?` is the transaction boundary: keep `self.cfg` matching the kernel.
         self.bpf_manager.reload_maps(&bpf_cfg)?;
 
-        info!(
-            "maps reloaded (ports/MSS; exclusions/cgroup need restart)"
-        );
+        info!("maps reloaded (ports/MSS; exclusions/cgroup need restart)");
 
         // Commit only kernel-accepted fields to keep memory in sync with the process.
         Self::apply_hot_reloadable(&mut self.cfg, new_cfg);
@@ -497,13 +492,27 @@ impl Engine {
     /// Fields captured by value at engine start: changing them needs a restart.
     fn restart_only_fields(old: &Config, new: &Config) -> Vec<&'static str> {
         let mut names = Vec::new();
-        if new.fake_ttl != old.fake_ttl { names.push("fake_ttl"); }
-        if new.fake_sni != old.fake_sni { names.push("fake_sni"); }
-        if new.fake_bad_checksum != old.fake_bad_checksum { names.push("fake_bad_checksum"); }
-        if new.auto_ttl != old.auto_ttl { names.push("auto_ttl"); }
-        if new.min_ttl != old.min_ttl { names.push("min_ttl"); }
-        if new.max_ttl != old.max_ttl { names.push("max_ttl"); }
-        if new.pqc != old.pqc { names.push("pqc"); }
+        if new.fake_ttl != old.fake_ttl {
+            names.push("fake_ttl");
+        }
+        if new.fake_sni != old.fake_sni {
+            names.push("fake_sni");
+        }
+        if new.fake_bad_checksum != old.fake_bad_checksum {
+            names.push("fake_bad_checksum");
+        }
+        if new.auto_ttl != old.auto_ttl {
+            names.push("auto_ttl");
+        }
+        if new.min_ttl != old.min_ttl {
+            names.push("min_ttl");
+        }
+        if new.max_ttl != old.max_ttl {
+            names.push("max_ttl");
+        }
+        if new.pqc != old.pqc {
+            names.push("pqc");
+        }
         names
     }
 
@@ -749,10 +758,18 @@ mod reload_commit_tests {
         reloaded.max_ttl += 1;
         reloaded.pqc = !reloaded.pqc;
         let names = Engine::restart_only_fields(&Config::default(), &reloaded);
-        assert_eq!(names, vec![
-            "fake_ttl", "fake_sni", "fake_bad_checksum", "auto_ttl",
-            "min_ttl", "max_ttl", "pqc"
-        ]);
+        assert_eq!(
+            names,
+            vec![
+                "fake_ttl",
+                "fake_sni",
+                "fake_bad_checksum",
+                "auto_ttl",
+                "min_ttl",
+                "max_ttl",
+                "pqc"
+            ]
+        );
     }
 }
 

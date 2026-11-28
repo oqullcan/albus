@@ -114,21 +114,26 @@ pub fn kv(label: &str, value: &str) {
 pub fn kv_status(label: &str, value: &str, active: bool) {
     let label = sanitize(label);
     let value = sanitize(value);
-    let dot = if active { paint(GREEN, "●") } else { paint(DIM, "○") };
+    let dot = if active {
+        paint(GREEN, "●")
+    } else {
+        paint(DIM, "○")
+    };
     println!("  {:<12} {}  {}", paint(DIM, &label), value, dot);
 }
 
 /// Print a section rule with a title.
 pub fn rule(title: &str) {
     let title = sanitize(title);
-    println!("\n{}  {}", paint(BOLD, &title), paint(DIM, "────────────────────────"));
+    println!(
+        "\n{}  {}",
+        paint(BOLD, &title),
+        paint(DIM, "────────────────────────")
+    );
 }
 
 /// Run a fallible operation with an animated spinner when attached to a TTY.
-pub fn spinner<T, E>(
-    message: &str,
-    operation: impl FnOnce() -> Result<T, E>,
-) -> Result<T, E> {
+pub fn spinner<T, E>(message: &str, operation: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
     let message = sanitize(message);
     if !color() {
         let result = operation();
@@ -183,24 +188,9 @@ mod tests {
     #[test]
     fn sanitize_removes_control_bidi_and_zero_width_chars() {
         let hostile = concat!(
-            "a",
-            "\u{0000}",
-            "\u{0009}",
-            "\u{000A}",
-            "\u{001B}",
-            "\u{001F}",
-            "\u{007F}",
-            "\u{0080}",
-            "\u{009F}",
-            "\u{200B}",
-            "\u{200E}",
-            "\u{200F}",
-            "\u{202A}",
-            "\u{202E}",
-            "\u{2066}",
-            "\u{2069}",
-            "\u{FEFF}",
-            "b",
+            "a", "\u{0000}", "\u{0009}", "\u{000A}", "\u{001B}", "\u{001F}", "\u{007F}",
+            "\u{0080}", "\u{009F}", "\u{200B}", "\u{200E}", "\u{200F}", "\u{202A}", "\u{202E}",
+            "\u{2066}", "\u{2069}", "\u{FEFF}", "b",
         );
         assert_eq!(sanitize(hostile), "ab");
     }

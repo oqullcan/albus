@@ -15,15 +15,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::info;
 use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW,
-    GetSecurityInfo, SetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW, GetSecurityInfo,
+    SetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::{
-    CreateWellKnownSid, GetAce, GetAclInformation, GetSecurityDescriptorDacl, GetTokenInformation,
-    IsWellKnownSid, EqualSid, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, PROTECTED_DACL_SECURITY_INFORMATION,
-    ACL_SIZE_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_USER, DACL_SECURITY_INFORMATION,
-    OWNER_SECURITY_INFORMATION, TOKEN_QUERY, TokenUser, WinBuiltinAdministratorsSid,
-    WinCreatorOwnerSid, WinLocalSystemSid, AclSizeInformation,
+    AclSizeInformation, CreateWellKnownSid, EqualSid, GetAce, GetAclInformation,
+    GetSecurityDescriptorDacl, GetTokenInformation, IsWellKnownSid, TokenUser,
+    WinBuiltinAdministratorsSid, WinCreatorOwnerSid, WinLocalSystemSid, ACCESS_ALLOWED_ACE,
+    ACE_HEADER, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL,
@@ -87,10 +87,7 @@ struct InterfaceState {
 }
 
 pub(crate) fn wide(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
-    s.as_ref()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
+    s.as_ref().encode_wide().chain(std::iter::once(0)).collect()
 }
 
 struct SdGuard(PSECURITY_DESCRIPTOR);
@@ -179,7 +176,8 @@ pub(crate) fn is_trusted_sid(sid: PSID) -> bool {
         // Program Files is owned by TrustedInstaller on a stock Windows image;
         // treating that default as untrusted would make the pinned service
         // image impossible to install.
-        let trusted_installer = wide("S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464");
+        let trusted_installer =
+            wide("S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464");
         let mut ti_buf = [0u8; 68];
         let mut ti: PSID = ti_buf.as_mut_ptr() as PSID;
         if ConvertStringSidToSidW(trusted_installer.as_ptr(), &mut ti) != 0
@@ -252,9 +250,7 @@ fn dacl_from_sd(sd: PSECURITY_DESCRIPTOR) -> Result<*mut ACL> {
     let mut present = 0i32;
     let mut dacl: *mut ACL = std::ptr::null_mut();
     let mut defaulted = 0i32;
-    let ok = unsafe {
-        GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted)
-    };
+    let ok = unsafe { GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) };
     if ok == 0 || present == 0 || dacl.is_null() {
         return Err(Error::other("security descriptor has no DACL"));
     }
@@ -356,7 +352,10 @@ pub(crate) fn harden_directory(path: &Path) -> Result<()> {
     }
     let meta = fs::symlink_metadata(path)?;
     if !meta.is_dir() || meta.file_type().is_symlink() {
-        return Err(Error::other(format!("refusing non-directory state path {}", path.display())));
+        return Err(Error::other(format!(
+            "refusing non-directory state path {}",
+            path.display()
+        )));
     }
     let wide_path = wide(path.to_string_lossy().as_ref());
     let handle = unsafe {
@@ -423,7 +422,9 @@ pub(crate) fn harden_directory(path: &Path) -> Result<()> {
         )
     };
     if owner_rc != 0 {
-        return Err(Error::other(format!("GetSecurityInfo(owner) failed: {owner_rc}")));
+        return Err(Error::other(format!(
+            "GetSecurityInfo(owner) failed: {owner_rc}"
+        )));
     }
     let _owner_guard = SdGuard(owner_sd);
     let take_owner = !is_trusted_sid(current_owner);
@@ -517,9 +518,8 @@ Get-DnsClientServerAddress -AddressFamily IPv4 |
     if text.trim().is_empty() {
         return Ok(Vec::new());
     }
-    let value: serde_json::Value = serde_json::from_str(text.trim()).map_err(|e| {
-        Error::other(format!("could not parse DNS interface snapshot: {}", e))
-    })?;
+    let value: serde_json::Value = serde_json::from_str(text.trim())
+        .map_err(|e| Error::other(format!("could not parse DNS interface snapshot: {}", e)))?;
     let rows = match value {
         serde_json::Value::Array(a) => a,
         serde_json::Value::Null => Vec::new(),
@@ -880,7 +880,8 @@ mod tests {
 
     #[test]
     fn unmarked_or_injected_snapshot_is_rejected() {
-        let unmarked = r#"{"interfaces":[{"index":7,"alias":"Ethernet","servers":["192.168.1.1"]}]}"#;
+        let unmarked =
+            r#"{"interfaces":[{"index":7,"alias":"Ethernet","servers":["192.168.1.1"]}]}"#;
         assert!(parse_snapshot(unmarked).is_err());
 
         let injected = format!(

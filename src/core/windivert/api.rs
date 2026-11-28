@@ -124,12 +124,9 @@ impl Api {
 
         macro_rules! sym {
             ($name:literal, $ty:ty) => {{
-                let sym = unsafe { lib.get::<$ty>(concat!($name, "\0").as_bytes()) }
-                    .map_err(|e| {
-                        std::io::Error::other(format!(
-                            "WinDivert DLL is missing {}: {}",
-                            $name, e
-                        ))
+                let sym =
+                    unsafe { lib.get::<$ty>(concat!($name, "\0").as_bytes()) }.map_err(|e| {
+                        std::io::Error::other(format!("WinDivert DLL is missing {}: {}", $name, e))
                     })?;
                 *sym
             }};
@@ -432,7 +429,10 @@ mod tests {
     #[test]
     fn embedded_driver_assets_are_pe_images() {
         assert!(WINDIVERT_DLL.starts_with(b"MZ"), "DLL must be a PE image");
-        assert!(WINDIVERT_SYS.starts_with(b"MZ"), "driver must be a PE image");
+        assert!(
+            WINDIVERT_SYS.starts_with(b"MZ"),
+            "driver must be a PE image"
+        );
         assert!(WINDIVERT_DLL.len() > 10_000);
         assert!(WINDIVERT_SYS.len() > 10_000);
     }
@@ -453,7 +453,10 @@ mod tests {
         a.set_checksum_flags(false, true, false);
         assert!(a.flags & (1 << 22) != 0, "TCP checksum flag is bit 22");
         assert!(a.flags & (1 << 21) == 0, "IP checksum flag must be clear");
-        assert!(a.outbound() && a.ipv6(), "other flags must survive rewrites");
+        assert!(
+            a.outbound() && a.ipv6(),
+            "other flags must survive rewrites"
+        );
     }
 
     fn scratch_dir(name: &str) -> std::path::PathBuf {
@@ -494,7 +497,10 @@ mod tests {
         let target = dir.join("WinDivert64.sys");
         std::fs::create_dir_all(&target).unwrap();
         let err = ensure_asset(&target, b"MZ");
-        assert!(err.is_err(), "a directory must never be replaced by an asset");
+        assert!(
+            err.is_err(),
+            "a directory must never be replaced by an asset"
+        );
         assert!(target.is_dir());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -511,7 +517,10 @@ mod tests {
         if std::os::windows::fs::symlink_file(&real, &link).is_ok() {
             assert!(ensure_asset(&link, b"MZ replacement").is_err());
             assert_eq!(std::fs::read(&real).unwrap(), &b"original"[..]);
-            assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+            assert!(std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink());
             let _ = std::fs::remove_file(&link);
         }
         let _ = std::fs::remove_file(&real);
