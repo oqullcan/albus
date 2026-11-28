@@ -11,8 +11,9 @@ one CLI, no tray panel.
   real connection survives (eBPF `sock_ops` on Linux, WinDivert on Windows).
 - Runs a DNS resolver on `127.0.0.1:53` and forwards queries over DoH, with
   DNSSEC validation, ECH support and an optional post-quantum probe.
-- Installs a fail-closed kill-switch: plaintext DNS that bypasses the local
-  resolver is dropped.
+- Installs a kill-switch that drops plaintext DNS bypassing the local resolver
+  while the daemon is running. A crash briefly lifts it during the automatic
+  cleanup, then `Restart=always` restores it after 3 s (see Service behaviour).
 - Exposes status as JSON for bars and panels, plus a log-following `monitor`
   command on both platforms.
 
@@ -119,11 +120,16 @@ The same flags work with `albus run --flag value` and
 
 ## Service behaviour
 
-- Linux: systemd unit runs as `User=albus`, `Restart=always`, with
-  `ExecStopPost` cleanup and polkit rules for DNS changes and manage-units.
+- Linux: systemd unit runs as `User=albus`, `Restart=always` (3 s), with
+  `ExecStopPost` cleanup on every stop, including crashes. That means the
+  kill-switch and network lockdown are briefly lifted after a crash and
+  re-applied on restart — a deliberate tradeoff so a daemon that fails to
+  start cannot leave the host locked down with no way to recover. Polkit rules
+  cover DNS changes and manage-units.
 - Windows: SCM service runs as LocalSystem, starts automatically and is
   configured for one restart after a crash. Control code 128 (cache flush) is
-  allowed only for SYSTEM and Administrators.
+  allowed only for SYSTEM and Administrators. The Windows section below makes
+  no fail-closed claim: protection is active while the service runs.
 - Both platforms restore the original DNS configuration before the process
   exits. If a restore fails, run `albus cleanup` manually.
 
