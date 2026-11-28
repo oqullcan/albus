@@ -1,0 +1,12 @@
+WinDivert 2.2.2 (official release archive "WinDivert-2.2.2-A"), x64 files:
+
+- WinDivert.dll
+- WinDivert64.sys
+
+Download: https://reqrypt.org/download/WinDivert-2.2.2-A.zip
+
+SHA-256 digests are pinned in SHA256SUMS and checked by a unit test against the
+embedded bytes (src/core/windivert/api.rs). The x64 files here were verified
+byte-for-byte against the official release archive on 2026-11-28.
+
+License: LGPL-3.0; see LICENSE in this directory.
