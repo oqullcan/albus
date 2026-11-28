@@ -49,9 +49,10 @@ jobs:
             echo "ERROR: pin every third-party action to a reviewed 40-char commit SHA (see TODO comments)."
           fi
           exit "$status"
-      - name: Install Rust stable
+      - name: Install Rust 1.88.0
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: 1.88.0
           components: clippy, rustfmt
 
       - name: Install eBPF build deps (clang + kernel headers)
@@ -82,11 +83,51 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
-      - name: Install Rust stable
+      - name: Install Rust 1.88.0
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.88.0
 
       - name: Build Windows binary
         run: cargo build --locked --all-targets
 
       - name: Windows unit tests
         run: cargo test --lib
+
+  cargo-deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: licenses, advisories and duplicate versions
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+
+  # Real-kernel smoke test. Not a merge gate: it needs a privileged runner and
+  # a suitable host kernel. Trigger with workflow_dispatch and inspect output.
+  kernel-ebpf:
+    if: github.event_name == 'workflow_dispatch'
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install Rust 1.88.0
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.88.0
+
+      - name: Install kernel and eBPF tools
+        run: sudo apt-get update && sudo apt-get install -y clang llvm linux-headers-generic linux-libc-dev bpftool
+
+      - name: Load and attach sock_ops on the real kernel
+        shell: bash
+        run: |
+          cargo build --release --locked
+          sudo timeout 20s ./target/release/albus run --ports 443 > /tmp/albus-kernel.log 2>&1 &
+          engine=$!
+          sleep 10
+          sudo bpftool prog show | grep -q albus_sockops
+          found=$?
+          sudo kill "$engine" 2>/dev/null || true
+          cat /tmp/albus-kernel.log
+          exit "$found"

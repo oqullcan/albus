@@ -1874,4 +1874,32 @@ mod elf_hardening_tests {
             "a failed detach must stay attached so Drop retries it"
         );
     }
+
+    #[test]
+    fn mutated_elf_headers_never_panic_the_parser() {
+        let base = make_elf(
+            64,
+            &with_null(vec![
+                Sec::code("sockops"),
+                Sec::symtab(3),
+                Sec::strtab(),
+                Sec::rela(),
+            ]),
+        );
+        let mut seed = 0x1234_5678u32;
+        for _ in 0..256 {
+            let mut bytes = base.clone();
+            for _ in 0..3 {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                let index = seed as usize % bytes.len();
+                bytes[index] ^= (seed >> 16) as u8;
+            }
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = parse_elf_sockops(&bytes, &HashMap::new());
+            }));
+            assert!(result.is_ok(), "ELF parser panicked on a mutated object");
+        }
+    }
 }

@@ -1823,6 +1823,32 @@ mod admission_control_tests {
 }
 
 #[cfg(test)]
+mod wire_mutation_tests {
+    use super::*;
+
+    #[test]
+    fn mutated_dns_wire_data_never_panics_the_parsers() {
+        let base = build_canary_query().expect("canary query");
+        let mut seed = 0x9e37_79b9u32;
+        for _ in 0..512 {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let mut data = base.clone();
+            let index = seed as usize % data.len();
+            data[index] ^= (seed >> 16) as u8;
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = parse_dns_name(&data, 12);
+                let _ = parse_dns_response(&data);
+                let _ = query_edns_payload_size(&data);
+                let _ = truncate_with_tc(&data, 512);
+            }));
+            assert!(result.is_ok(), "DNS parser panicked on mutated wire data");
+        }
+    }
+}
+
+#[cfg(test)]
 mod tcp_tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
