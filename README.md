@@ -141,6 +141,10 @@ The same flags work with `albus run --flag value` and
 
 - `C:\ProgramData\albus` is hardened to SYSTEM/Administrators with a protected
   DACL; the snapshot, config, log and WinDivert runtime files live under it.
+- Some antivirus products flag WinDivert as "HackTool" because a packet
+  inspection driver can also be used to block traffic. The bundled DLL and
+  driver are the officially signed WinDivert 2.2.2 files (hashes pinned in
+  `vendor/windivert/SHA256SUMS`); verify those hashes before adding an exclusion.
 - `service.log` records engine and DNS events; `albus monitor` follows it.
 - Network lockdown installs a verified Windows Firewall rule for TCP 80/443.
   It needs Windows PowerShell and the `NetSecurity` module.
