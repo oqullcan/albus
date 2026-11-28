@@ -20,7 +20,8 @@ Constraints to resolve before submission:
   be usable from a local source.
 - Upgrade behavior must call `albus service stop` before replacing the binary
   (overwriting a running image fails on Windows), then `albus service install`
-  and `albus service start`. This is the same gap tracked for Linux in item 2.
+  and `albus service start`. The Linux reinstall-over-running-service path has
+  the same unresolved gap.
 
 ## Later path: MSI
 
@@ -39,5 +40,5 @@ CLI-managed.
 ## Status
 
 Design only. Implementation waits on a code-signing secret and on a verified
-in-place upgrade flow. P1-4 (the Windows release workflow) is complete; this
-document is the handoff for that follow-up work.
+in-place upgrade flow. The unsigned Windows release workflow is already in
+place; this document is the handoff for the packaging follow-up.

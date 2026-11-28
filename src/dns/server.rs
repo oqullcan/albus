@@ -29,7 +29,9 @@ pub(crate) const MAX_CONCURRENT_DNS_TASKS: usize = 512;
 /// TCP DNS frames larger than a normal UDP buffer are refused outright.
 const MAX_TCP_QUERY_BYTES: usize = 4096;
 const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
-const TCP_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+// Longer than the 10 s DNSSEC validation timeout so a slow validation still
+// returns an answer (or an explicit "unverified" result) before the frame times out.
+const TCP_QUERY_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Hard cap on distinct answer IPs retained for decoy matching.
 pub(crate) const MAX_IP_QUEUE_ENTRIES: usize = 4096;
@@ -440,11 +442,8 @@ fn truncate_with_tc(response: &[u8], limit: usize) -> Vec<u8> {
     }
     let mut out = response[..pos.min(limit).min(response.len())].to_vec();
     out[2] |= 0x02;
-    out[4] = (questions >> 8) as u8;
-    out[5] = questions as u8;
-    out[7] = 0;
-    out[9] = 0;
-    out[11] = 0;
+    out[4..6].copy_from_slice(&questions.to_be_bytes());
+    out[6..12].fill(0);
     out
 }
 
@@ -492,9 +491,12 @@ async fn write_tcp_response<W: AsyncWrite + Unpin>(
 }
 
 async fn serve_tcp_connection(stream: TcpStream, state: Arc<QueryState>) {
-    if state.semaphore.clone().try_acquire_owned().is_err() {
-        return;
-    }
+    // Hold the shared slot for the whole connection so idle clients cannot
+    // bypass the concurrency budget that UDP queries also respect.
+    let _permit = match state.semaphore.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => return,
+    };
     let (mut reader, mut writer) = stream.into_split();
     loop {
         let mut query = Vec::new();
@@ -1854,7 +1856,7 @@ mod tcp_tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::Semaphore;
 
-    fn query_state() -> Arc<QueryState> {
+    fn query_state_with_permits(permits: usize) -> Arc<QueryState> {
         let server = DnsServer::new("cloudflare", &[], false, false, false).expect("server");
         Arc::new(QueryState {
             resolver: server.resolver,
@@ -1863,8 +1865,12 @@ mod tcp_tests {
             ip_queue: server.ip_queue.clone(),
             block_ipv6: server.block_ipv6,
             dnssec: server.dnssec,
-            semaphore: Arc::new(Semaphore::new(4)),
+            semaphore: Arc::new(Semaphore::new(permits)),
         })
+    }
+
+    fn query_state() -> Arc<QueryState> {
+        query_state_with_permits(4)
     }
 
     #[test]
@@ -1888,6 +1894,27 @@ mod tcp_tests {
         assert_eq!(truncated[7], 0, "answers must be dropped");
         assert_eq!(truncated[9], 0, "authority records must be dropped");
         assert_eq!(truncated[11], 0, "additional records must be dropped");
+    }
+
+    #[test]
+    fn truncate_with_tc_clears_high_count_bytes() {
+        let question = b"\x01a\x04test\x00\x00\x01\x00\x01";
+        let mut response = vec![0u8; 12 + question.len() + 64];
+        response[..2].copy_from_slice(&0x1234u16.to_be_bytes());
+        response[2] = 0x81;
+        response[3] = 0x80;
+        response[4..6].copy_from_slice(&1u16.to_be_bytes());
+        response[6..8].copy_from_slice(&300u16.to_be_bytes());
+        response[8..10].copy_from_slice(&300u16.to_be_bytes());
+        response[10..12].copy_from_slice(&300u16.to_be_bytes());
+        response[12..12 + question.len()].copy_from_slice(question);
+
+        let truncated = truncate_with_tc(&response, 12 + question.len());
+        assert_eq!(
+            &truncated[4..12],
+            &[0, 1, 0, 0, 0, 0, 0, 0],
+            "every count above QDCOUNT must be zero, including high bytes"
+        );
     }
 
     #[test]
@@ -1937,6 +1964,45 @@ mod tcp_tests {
             build_canary_response(&query, Ipv4Addr::new(127, 0, 0, 99)),
             "TCP must use the same resolver path as UDP"
         );
+    }
+
+    #[tokio::test]
+    async fn tcp_connection_beyond_the_shared_budget_is_closed_without_reply() {
+        let state = query_state_with_permits(1);
+        let query = build_canary_query().expect("canary query");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = Arc::clone(&state);
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.expect("accept");
+                let client_state = Arc::clone(&server);
+                tokio::spawn(async move {
+                    serve_tcp_connection(stream, client_state).await;
+                });
+            }
+        });
+
+        // The first connection holds the only permit while it stays open.
+        let mut first = TcpStream::connect(addr).await.expect("first connect");
+        first
+            .write_all(&(query.len() as u16).to_be_bytes())
+            .await
+            .expect("first prefix");
+        first.write_all(&query).await.expect("first query");
+        let mut reply = [0u8; 2];
+        first.read_exact(&mut reply).await.expect("first reply");
+
+        let mut second = TcpStream::connect(addr).await.expect("second connect");
+        second
+            .write_all(&(query.len() as u16).to_be_bytes())
+            .await
+            .expect("second prefix");
+        second.write_all(&query).await.expect("second query");
+        let outcome = tokio::time::timeout(Duration::from_secs(1), second.read_exact(&mut reply))
+            .await
+            .expect("must not hang");
+        assert!(outcome.is_err(), "a shed TCP connection must not be served");
     }
 
     #[tokio::test]

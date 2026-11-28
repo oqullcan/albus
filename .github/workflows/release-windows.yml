@@ -14,16 +14,17 @@ permissions:
   contents: read
 
 jobs:
-  release-windows:
+  build-windows:
     runs-on: windows-latest
-    # Only the publish step needs write access; the build stays read-only.
     permissions:
-      contents: write
+      contents: read
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
-      - name: Install Rust stable
+      - name: Install Rust 1.88.0
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.88.0
 
       - name: Build release binary
         shell: pwsh
@@ -39,6 +40,29 @@ jobs:
           sha256sum albus.exe > SHA256SUMS
           cat SHA256SUMS
 
+      - name: Upload release assets
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: windows-release
+          path: |
+            target/release/albus.exe
+            target/release/SHA256SUMS
+
+  # Only this job receives write access; the build above stays read-only.
+  publish-windows:
+    needs: build-windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Download release assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: windows-release
+          path: dist
+
       - name: Publish release assets
         shell: bash
         env:
@@ -46,9 +70,9 @@ jobs:
           TAG: ${{ inputs.tag }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" target/release/albus.exe target/release/SHA256SUMS --clobber
+            gh release upload "$TAG" dist/albus.exe dist/SHA256SUMS --clobber
           else
-            gh release create "$TAG" target/release/albus.exe target/release/SHA256SUMS \
+            gh release create "$TAG" dist/albus.exe dist/SHA256SUMS \
               --title "Windows $TAG (unsigned)" \
               --notes "Windows build of $TAG. This binary is UNSIGNED (no code-signing secret is configured); verify SHA256SUMS before running."
           fi
