@@ -701,6 +701,10 @@ mod atomic_write_tests {
     /// A failed staged write leaves the target's original content intact.
     #[test]
     fn test_write_is_atomic_and_preserves_the_original_on_failure() {
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipping: root bypasses the read-only directory this test needs");
+            return;
+        }
         let d = tmpdir("atomic");
         let target = d.join("resolv.conf");
         write(&target, "nameserver 9.9.9.9\n");
@@ -856,6 +860,10 @@ mod atomic_write_tests {
     /// A service-account-owned backup must not be installed by root.
     #[test]
     fn test_backup_written_by_service_account_is_refused() {
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipping: root cannot impersonate an unprivileged backup writer");
+            return;
+        }
         use std::os::unix::fs::MetadataExt;
 
         let d = tmpdir("untrusted-backup");
