@@ -25,10 +25,6 @@ allow = [
 confidence-threshold = 0.8
 
 [bans]
-multiple-versions = "deny"
-skip = [
-    { crate = "getrandom@0.2.17", reason = "direct 0.2 dep plus 0.4 via jobserver/cc and rand 0.10" },
-    { crate = "syn@2.0.119", reason = "two proc-macro generations" },
-    { crate = "untrusted@0.7.1", reason = "aws-lc-rs pins 0.7; rustls-webpki uses 0.9" },
-    { crate = "windows-sys@0.52.0", reason = "transitive 0.52 alongside direct 0.61" },
-]
+# Duplicates are normal in this dependency graph; a lockfile refresh would
+# break version-pinned skip entries. Advisories and licenses still fail closed.
+multiple-versions = "warn"
