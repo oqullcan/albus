@@ -5,8 +5,9 @@ use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::net::UdpSocket;
-use tokio::sync::broadcast;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::{broadcast, Semaphore};
 use tracing::{debug, error, info, warn};
 
 /// Message used when the upstream concurrency limit sheds a query.
@@ -22,6 +23,13 @@ pub(crate) const HEAL_RATE_WINDOW: Duration = Duration::from_secs(300);
 
 /// Upper bound on how long `stop()` waits for the canary task to finish.
 const CANARY_STOP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// One shared budget for UDP queries and TCP client connections.
+pub(crate) const MAX_CONCURRENT_DNS_TASKS: usize = 512;
+/// TCP DNS frames larger than a normal UDP buffer are refused outright.
+const MAX_TCP_QUERY_BYTES: usize = 4096;
+const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+const TCP_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Hard cap on distinct answer IPs retained for decoy matching.
 pub(crate) const MAX_IP_QUEUE_ENTRIES: usize = 4096;
@@ -220,6 +228,292 @@ use super::dnssec::{DnssecState, DnssecValidator};
 use super::doh::DoHResolver;
 use super::ech::EchConfigCache;
 
+/// Everything both the UDP and TCP listeners need to answer a wire query.
+/// Both transports call `resolve_query`, so DNSSEC, cache, ECS/padding and
+/// kill-switch handling cannot diverge into a second, leaky path.
+struct QueryState {
+    resolver: DoHResolver,
+    cache: Arc<DnsCache>,
+    validator: Arc<DnssecValidator>,
+    ip_queue: Arc<std::sync::Mutex<IpQueue>>,
+    block_ipv6: bool,
+    dnssec: bool,
+    semaphore: Arc<Semaphore>,
+}
+
+fn servfail_response(query: &[u8]) -> Vec<u8> {
+    if query.len() < 4 {
+        return Vec::new();
+    }
+    let mut response = query.to_vec();
+    response[2] |= 0x80;
+    response[3] = (response[3] & 0xF0) | 0x02;
+    response
+}
+
+async fn resolve_query(state: &QueryState, query_data: Vec<u8>) -> Vec<u8> {
+    if is_canary_query(&query_data) {
+        return build_canary_response(&query_data, Ipv4Addr::new(127, 0, 0, 99));
+    }
+
+    if state.block_ipv6 && is_aaaa_query(&query_data) {
+        return build_nodata_response(&query_data);
+    }
+
+    if let Some(cached_resp) = state.cache.get(&query_data) {
+        if let Some((domain, ips)) = parse_dns_response(&cached_resp) {
+            if !ips.is_empty() {
+                debug!(
+                    domain = %domain,
+                    ips = ?ips,
+                    source = "cache_0ms",
+                    "DNS cache hit"
+                );
+                let mut map = lock_ip_queue(&state.ip_queue);
+                ip_queue_insert(&mut map, &domain, ips, Instant::now());
+                drop(map);
+            }
+        }
+        return cached_resp;
+    }
+
+    let outgoing_query = if state.dnssec {
+        enable_dnssec_do(&query_data)
+    } else {
+        query_data.clone()
+    };
+
+    match state.resolver.resolve(&outgoing_query).await {
+        Ok((resp_bytes, via)) => {
+            let dnssec_state = if state.dnssec {
+                match super::cache::extract_query_key(&query_data) {
+                    Some(key) => {
+                        match tokio::time::timeout(
+                            std::time::Duration::from_secs(10),
+                            state.validator.validate(
+                                &key.name,
+                                key.qtype,
+                                &resp_bytes,
+                                &state.resolver,
+                            ),
+                        )
+                        .await
+                        {
+                            Ok(state) => Some(state),
+                            Err(_) => {
+                                warn!("dnssec validation timed out; serving unverified");
+                                Some(DnssecState::Indeterminate)
+                            }
+                        }
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
+
+            if dnssec_state == Some(DnssecState::Bogus) {
+                warn!("dnssec BOGUS response rejected (not cached, SERVFAIL sent)");
+                return servfail_response(&query_data);
+            }
+
+            let upstream_ad = is_dnssec_authenticated(&resp_bytes);
+            let resp_bytes = normalize_ad_bit(resp_bytes, state.dnssec, dnssec_state);
+            let is_ad = is_dnssec_authenticated(&resp_bytes);
+
+            if response_is_cacheable(dnssec_state) {
+                state.cache.insert(&query_data, &resp_bytes);
+            }
+
+            if let Some((domain, ips)) = parse_dns_response(&resp_bytes) {
+                if !ips.is_empty() {
+                    debug!(
+                        domain = %domain,
+                        ips = ?ips,
+                        via = %via,
+                        upstream_claimed_ad = upstream_ad,
+                        dnssec_authenticated = is_ad,
+                        dnssec_local = ?dnssec_state,
+                        "DNS resolved"
+                    );
+                    let mut map = lock_ip_queue(&state.ip_queue);
+                    ip_queue_insert(&mut map, &domain, ips, Instant::now());
+                    drop(map);
+                }
+            }
+            resp_bytes
+        }
+        Err(e) => {
+            debug!("DNS resolution error: {}", e);
+            servfail_response(&query_data)
+        }
+    }
+}
+
+/// Advertised EDNS UDP payload size from the OPT pseudo-record, never below
+/// the RFC 1035 default of 512. Malformed queries use the default.
+fn query_edns_payload_size(query: &[u8]) -> usize {
+    if query.len() < 12 {
+        return 512;
+    }
+    let questions = u16::from_be_bytes([query[4], query[5]]) as usize;
+    let authorities = u16::from_be_bytes([query[8], query[9]]) as usize;
+    let additional = u16::from_be_bytes([query[10], query[11]]) as usize;
+    if additional == 0 {
+        return 512;
+    }
+
+    let mut pos = 12usize;
+    for _ in 0..questions {
+        let (_, next) = match parse_dns_name(query, pos) {
+            Some(parsed) => parsed,
+            None => return 512,
+        };
+        pos = next;
+        if pos + 4 > query.len() {
+            return 512;
+        }
+        pos += 4;
+    }
+    for _ in 0..authorities {
+        let next = match parse_dns_name(query, pos) {
+            Some((_, next)) => next,
+            None => return 512,
+        };
+        if next + 10 > query.len() {
+            return 512;
+        }
+        pos = next + 10;
+    }
+
+    for _ in 0..additional {
+        if pos >= query.len() {
+            return 512;
+        }
+        pos += if query[pos] == 0 {
+            1
+        } else {
+            match parse_dns_name(query, pos) {
+                Some((_, next)) => next,
+                None => return 512,
+            }
+        };
+        if pos + 10 > query.len() {
+            return 512;
+        }
+        let record_type = u16::from_be_bytes([query[pos], query[pos + 1]]);
+        let class = u16::from_be_bytes([query[pos + 2], query[pos + 3]]);
+        let rdlength = u16::from_be_bytes([query[pos + 8], query[pos + 9]]) as usize;
+        if record_type == 41 {
+            return class.max(512) as usize;
+        }
+        pos += 10 + rdlength;
+        if pos > query.len() {
+            return 512;
+        }
+    }
+    512
+}
+
+/// Keeps the header and all question records, drops every answer/authority/
+/// additional record and sets TC so the client retries over TCP (RFC 1035 4.2.2).
+fn truncate_with_tc(response: &[u8], limit: usize) -> Vec<u8> {
+    if response.len() <= limit || response.len() < 12 {
+        return response.to_vec();
+    }
+    let questions = u16::from_be_bytes([response[4], response[5]]);
+    let mut pos = 12usize;
+    for _ in 0..questions {
+        match parse_dns_name(response, pos) {
+            Some((_, next)) => pos = next,
+            None => {
+                let mut out = response[..limit.min(response.len())].to_vec();
+                out[2] |= 0x02;
+                return out;
+            }
+        }
+        pos += 4;
+        if pos > response.len() {
+            pos = response.len();
+            break;
+        }
+    }
+    let mut out = response[..pos.min(limit).min(response.len())].to_vec();
+    out[2] |= 0x02;
+    out[4] = (questions >> 8) as u8;
+    out[5] = questions as u8;
+    out[7] = 0;
+    out[9] = 0;
+    out[11] = 0;
+    out
+}
+
+async fn read_tcp_query<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<bool> {
+    let mut prefix = [0u8; 2];
+    if let Err(e) = reader.read_exact(&mut prefix[..1]).await {
+        if e.kind() == std::io::ErrorKind::UnexpectedEof {
+            return Ok(false);
+        }
+        return Err(e);
+    }
+    reader.read_exact(&mut prefix[1..]).await?;
+    let len = u16::from_be_bytes(prefix) as usize;
+    if len == 0 || len > MAX_TCP_QUERY_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid TCP DNS frame length",
+        ));
+    }
+    buf.resize(len, 0);
+    reader.read_exact(buf).await?;
+    Ok(true)
+}
+
+async fn write_tcp_response<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    response: &[u8],
+) -> std::io::Result<()> {
+    if response.is_empty() {
+        return Ok(());
+    }
+    let response = if response.len() > u16::MAX as usize {
+        truncate_with_tc(response, u16::MAX as usize)
+    } else {
+        response.to_vec()
+    };
+    writer
+        .write_all(&(response.len() as u16).to_be_bytes())
+        .await?;
+    writer.write_all(&response).await?;
+    writer.flush().await
+}
+
+async fn serve_tcp_connection(stream: TcpStream, state: Arc<QueryState>) {
+    if state.semaphore.clone().try_acquire_owned().is_err() {
+        return;
+    }
+    let (mut reader, mut writer) = stream.into_split();
+    loop {
+        let mut query = Vec::new();
+        match tokio::time::timeout(TCP_IDLE_TIMEOUT, read_tcp_query(&mut reader, &mut query)).await
+        {
+            Ok(Ok(true)) => {}
+            _ => break,
+        }
+        let response =
+            match tokio::time::timeout(TCP_QUERY_TIMEOUT, resolve_query(&state, query)).await {
+                Ok(response) => response,
+                Err(_) => break,
+            };
+        if write_tcp_response(&mut writer, &response).await.is_err() {
+            break;
+        }
+    }
+}
+
 /// One decoy-mapping entry, stamped so it can expire.
 #[derive(Debug)]
 pub(crate) struct IpQueueEntry {
@@ -397,6 +691,12 @@ impl DnsServer {
                 return Err(format!("failed to bind UDP socket to 127.0.0.1:53: {}", e).into());
             }
         };
+        let tcp_listener = match TcpListener::bind("127.0.0.1:53").await {
+            Ok(listener) => listener,
+            Err(e) => {
+                return Err(format!("failed to bind TCP listener to 127.0.0.1:53: {}", e).into());
+            }
+        };
 
         info!(
             addr = "127.0.0.1:53",
@@ -405,17 +705,22 @@ impl DnsServer {
             dnssec = self.dnssec,
             pqc = self.pqc,
             cache_capacity = 2048,
-            "DNS server started"
+            "DNS server started on UDP and TCP"
         );
 
         let socket = Arc::new(socket);
         let resolver = self.resolver.with_ech_upgraded(&self.ech_cache).await;
         resolver.spawn_pq_probe();
-        let cache = self.cache.clone();
-        let validator = self.validator.clone();
-        let ip_queue = self.ip_queue.clone();
-        let block_ipv6 = self.block_ipv6;
-        let dnssec = self.dnssec;
+        let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_DNS_TASKS));
+        let state = Arc::new(QueryState {
+            resolver: resolver.clone(),
+            cache: self.cache.clone(),
+            validator: self.validator.clone(),
+            ip_queue: self.ip_queue.clone(),
+            block_ipv6: self.block_ipv6,
+            dnssec: self.dnssec,
+            semaphore: semaphore.clone(),
+        });
         let mut shutdown_rx = self.shutdown_tx.subscribe();
 
         // A new session starts with a fresh heal budget and no restore marker.
@@ -527,8 +832,30 @@ impl DnsServer {
         });
         *self.canary_handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(canary_handle);
 
-        const MAX_CONCURRENT_DNS_TASKS: usize = 512;
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DNS_TASKS));
+        let mut tcp_shutdown_rx = self.shutdown_tx.subscribe();
+        let tcp_state = state.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    incoming = tcp_listener.accept() => {
+                        match incoming {
+                            Ok((stream, peer)) => {
+                                debug!(peer = %peer, "DNS TCP connection accepted");
+                                let client_state = tcp_state.clone();
+                                tokio::spawn(async move {
+                                    serve_tcp_connection(stream, client_state).await;
+                                });
+                            }
+                            Err(e) => {
+                                error!("TCP accept error: {}", e);
+                                break;
+                            }
+                        }
+                    }
+                    _ = tcp_shutdown_rx.recv() => break,
+                }
+            }
+        });
 
         tokio::spawn(async move {
             let mut buf = [0u8; 4096];
@@ -563,132 +890,22 @@ impl DnsServer {
 
                                 let query_data = buf[..len].to_vec();
                                 let socket_clone = socket.clone();
-                                let resolver_clone = resolver.clone();
-                                let cache_clone = cache.clone();
-                                let validator_clone = validator.clone();
-                                let ip_queue_clone = ip_queue.clone();
+                                let udp_state = state.clone();
 
                                 tokio::spawn(async move {
                                     let _permit = permit;
-
-                                    if is_canary_query(&query_data) {
-                                        let canary_resp = build_canary_response(&query_data, Ipv4Addr::new(127, 0, 0, 99));
-                                        let _ = socket_clone.send_to(&canary_resp, peer_addr).await;
+                                    let limit = query_edns_payload_size(&query_data).max(512);
+                                    let response = resolve_query(&udp_state, query_data).await;
+                                    if response.is_empty() {
                                         return;
                                     }
-
-                                    if block_ipv6 && is_aaaa_query(&query_data) {
-                                        let nodata = build_nodata_response(&query_data);
-                                        let _ = socket_clone.send_to(&nodata, peer_addr).await;
-                                        return;
-                                    }
-
-                                    if let Some(cached_resp) = cache_clone.get(&query_data) {
-                                        if let Some((domain, ips)) = parse_dns_response(&cached_resp) {
-                                            if !ips.is_empty() {
-                                                debug!(
-                                                    domain = %domain,
-                                                    ips = ?ips,
-                                                    source = "cache_0ms",
-                                                    "DNS cache hit"
-                                                );
-                                                let mut map = lock_ip_queue(&ip_queue_clone);
-                                                ip_queue_insert(&mut map, &domain, ips, Instant::now());
-                                                drop(map);
-                                            }
-                                        }
-                                        let _ = socket_clone.send_to(&cached_resp, peer_addr).await;
-                                        return;
-                                    }
-
-                                    let outgoing_query = if dnssec {
-                                        enable_dnssec_do(&query_data)
+                                    let response = if response.len() > limit {
+                                        truncate_with_tc(&response, limit)
                                     } else {
-                                        query_data.clone()
+                                        response
                                     };
-
-                                    match resolver_clone.resolve(&outgoing_query).await {
-                                        Ok((resp_bytes, via)) => {
-                                            let dnssec_state = if dnssec {
-                                                match crate::dns::cache::extract_query_key(&query_data) {
-                                                    Some(key) => {
-                                                        match tokio::time::timeout(
-                                                            std::time::Duration::from_secs(10),
-                                                            validator_clone.validate(
-                                                                &key.name,
-                                                                key.qtype,
-                                                                &resp_bytes,
-                                                                &resolver_clone,
-                                                            ),
-                                                        )
-                                                        .await
-                                                        {
-                                                            Ok(s) => Some(s),
-                                                            Err(_) => {
-                                                                warn!("dnssec validation timed out; serving unverified");
-                                                                Some(DnssecState::Indeterminate)
-                                                            }
-                                                        }
-                                                    }
-                                                    None => None,
-                                                }
-                                            } else {
-                                                None
-                                            };
-                                            if dnssec_state == Some(DnssecState::Bogus) {
-                                                warn!("dnssec BOGUS response rejected (not cached, SERVFAIL sent)");
-                                                if query_data.len() >= 4 {
-                                                    let mut fail_resp = query_data.clone();
-                                                    fail_resp[2] |= 0x80;
-                                                    fail_resp[3] = (fail_resp[3] & 0xF0) | 0x02;
-                                                    let _ = socket_clone.send_to(&fail_resp, peer_addr).await;
-                                                }
-                                                return;
-                                            }
-                                            let upstream_ad = is_dnssec_authenticated(&resp_bytes);
-                                            let resp_bytes = normalize_ad_bit(
-                                                resp_bytes,
-                                                dnssec,
-                                                dnssec_state,
-                                            );
-                                            let is_ad = is_dnssec_authenticated(&resp_bytes);
-
-                                            if response_is_cacheable(dnssec_state) {
-                                                cache_clone.insert(&query_data, &resp_bytes);
-                                            }
-
-                                            if let Some((domain, ips)) = parse_dns_response(&resp_bytes) {
-                                                if !ips.is_empty() {
-                                                    debug!(
-                                                        domain = %domain,
-                                                        ips = ?ips,
-                                                        via = %via,
-                                                        upstream_claimed_ad = upstream_ad,
-                                                        dnssec_authenticated = is_ad,
-                                                        dnssec_local = ?dnssec_state,
-                                                        "DNS resolved"
-                                                    );
-                                                    let mut map = lock_ip_queue(&ip_queue_clone);
-                                                    ip_queue_insert(&mut map, &domain, ips, Instant::now());
-                                                    drop(map);
-                                                }
-                                            }
-
-                                            if let Err(e) = socket_clone.send_to(&resp_bytes, peer_addr).await {
-                                                debug!("failed to send DNS reply to {}: {}", peer_addr, e);
-                                            }
-                                        }
-                                        Err(e) => {
-                                            debug!("DNS resolution error: {}", e);
-                                            if query_data.len() >= 2 {
-                                                let mut fail_resp = query_data.clone();
-                                                if fail_resp.len() >= 4 {
-                                                    fail_resp[2] |= 0x80;
-                                                    fail_resp[3] = (fail_resp[3] & 0xF0) | 0x02;
-                                                    let _ = socket_clone.send_to(&fail_resp, peer_addr).await;
-                                                }
-                                            }
-                                        }
+                                    if let Err(e) = socket_clone.send_to(&response, peer_addr).await {
+                                        debug!("failed to send DNS reply to {}: {}", peer_addr, e);
                                     }
                                 });
                             }
@@ -1602,6 +1819,126 @@ mod admission_control_tests {
             response_is_cacheable(None),
             "DNSSEC disabled: no verdict, so the normal caching policy applies"
         );
+    }
+}
+
+#[cfg(test)]
+mod tcp_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::Semaphore;
+
+    fn query_state() -> Arc<QueryState> {
+        let server = DnsServer::new("cloudflare", &[], false, false, false).expect("server");
+        Arc::new(QueryState {
+            resolver: server.resolver,
+            cache: server.cache.clone(),
+            validator: server.validator.clone(),
+            ip_queue: server.ip_queue.clone(),
+            block_ipv6: server.block_ipv6,
+            dnssec: server.dnssec,
+            semaphore: Arc::new(Semaphore::new(4)),
+        })
+    }
+
+    #[test]
+    fn truncate_with_tc_sets_tc_and_drops_answer_records() {
+        let question = b"\x01a\x04test\x00\x00\x01\x00\x01";
+        let mut response = vec![0u8; 12];
+        response[..2].copy_from_slice(&0x1234u16.to_be_bytes());
+        response[2] = 0x81;
+        response[3] = 0x80;
+        response[5] = 1; // QDCOUNT
+        response[7] = 2; // ANCOUNT
+        response[9] = 1; // NSCOUNT
+        response[11] = 1; // ARCOUNT
+        response.extend_from_slice(question);
+        response.extend_from_slice(&[0u8; 32]);
+
+        let truncated = truncate_with_tc(&response, 12 + question.len());
+        assert_eq!(&truncated[12..], question, "question section must survive");
+        assert_ne!(truncated[2] & 0x02, 0, "TC bit must be set");
+        assert_eq!(truncated[5], 1, "question count unchanged");
+        assert_eq!(truncated[7], 0, "answers must be dropped");
+        assert_eq!(truncated[9], 0, "authority records must be dropped");
+        assert_eq!(truncated[11], 0, "additional records must be dropped");
+    }
+
+    #[test]
+    fn edns_payload_size_uses_opt_class_and_defaults_to_512() {
+        let plain = vec![0u8; 12];
+        assert_eq!(query_edns_payload_size(&plain), 512);
+
+        let mut with_opt = vec![0u8; 12];
+        with_opt[5] = 1; // QDCOUNT
+        with_opt.extend_from_slice(b"\x01a\x00\x00\x01\x00\x01");
+        with_opt[11] = 1; // ARCOUNT
+        with_opt.extend_from_slice(&[0, 0x00, 0x29, 0x04, 0xd0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(query_edns_payload_size(&with_opt), 1232);
+
+        let malformed = vec![0u8; 3];
+        assert_eq!(query_edns_payload_size(&malformed), 512);
+    }
+
+    #[tokio::test]
+    async fn tcp_stream_answers_canary_query_with_length_prefix() {
+        let state = query_state();
+        let query = build_canary_query().expect("canary query");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            serve_tcp_connection(stream, state).await;
+        });
+
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+        stream
+            .write_all(&(query.len() as u16).to_be_bytes())
+            .await
+            .expect("prefix");
+        stream.write_all(&query).await.expect("query");
+
+        let mut prefix = [0u8; 2];
+        stream
+            .read_exact(&mut prefix)
+            .await
+            .expect("response prefix");
+        let len = u16::from_be_bytes(prefix) as usize;
+        let mut body = vec![0u8; len];
+        stream.read_exact(&mut body).await.expect("response body");
+        assert_eq!(
+            body,
+            build_canary_response(&query, Ipv4Addr::new(127, 0, 0, 99)),
+            "TCP must use the same resolver path as UDP"
+        );
+    }
+
+    #[tokio::test]
+    async fn tcp_reader_waits_for_split_length_and_rejects_oversized_frame() {
+        let (mut client, mut server) = tokio::io::duplex(64);
+        client.write_all(&[0]).await.expect("first prefix byte");
+        let reader = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            read_tcp_query(&mut server, &mut buf).await.map(|_| buf)
+        });
+        client.write_all(&[5]).await.expect("second prefix byte");
+        client.write_all(b"hello").await.expect("frame body");
+        assert_eq!(reader.await.expect("join").expect("frame"), b"hello");
+
+        let (mut client, mut server) = tokio::io::duplex(8);
+        client
+            .write_all(&(MAX_TCP_QUERY_BYTES as u16 + 1).to_be_bytes())
+            .await
+            .expect("oversized prefix");
+        let mut buf = Vec::new();
+        let err = tokio::time::timeout(
+            Duration::from_secs(1),
+            read_tcp_query(&mut server, &mut buf),
+        )
+        .await
+        .expect("no timeout")
+        .expect_err("oversized frame must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 }
 
