@@ -13,14 +13,24 @@
   hermetic embedded-bytes hash test.
 - Pinned Rust 1.88.0 and `rust-version`, added `cargo deny check`, a manual
   real-kernel eBPF smoke job and dependency-free DNS/ELF mutation tests.
-- Production panic sites were audited (21 before, 0 bare `unwrap`/`expect`
-  left): poisoned WinDivert config locks recover instead of panicking, and
-  fixed-size ELF/perf slices carry documented `expect` reasons. DNS modules had
-  no production panics.
+- Production panic sites were audited: every `unwrap` call was converted to a
+  documented `expect` (about 18 remain in Linux production code and still abort
+  the daemon if the invariant is violated). Poisoned WinDivert config locks now
+  recover instead of panicking; DNS modules have no production panics.
 - Windows: state directories are now created with the protected DACL in one
   step, and the WinDivert runtime path refuses missing or relative
   `LOCALAPPDATA` instead of falling back to the process directory or drive root.
 - Added SECURITY.md, CONTRIBUTING.md and this changelog.
+- Security gates now run on `dev` pushes as well as `master`. Pinned Rust 1.88
+  clippy findings were cleared without changing runtime behaviour.
+- systemd unit gained kernel/namespace/syscall hardening directives with
+  pure-function unit tests; runtime verification on a real host is pending.
+- TCP DNS clients use a separate 64-connection budget so a local connection
+  flood cannot shed UDP queries; transient `accept` errors are retried.
+- The manual real-kernel eBPF job no longer stops on a transient `bpftool`
+  grep failure and always logs and cleans up the daemon.
+- `cargo-deny` now warns on duplicate crate versions instead of relying on
+  version-pinned skip entries.
 
 ## [2.3.0]
 

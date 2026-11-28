@@ -18,8 +18,17 @@ cargo clippy --all-targets -- -D warnings
 cargo test --lib
 ```
 
+On Linux and macOS:
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test --lib
+```
+
 All three must pass. If clippy cannot run in your environment, say so in the
-commit message; CI runs the same gate with pinned Rust 1.88.0.
+commit message; CI runs the same gate with pinned Rust 1.88.0 on pushes to both
+`master` and `dev`.
 
 ## Dependencies
 
