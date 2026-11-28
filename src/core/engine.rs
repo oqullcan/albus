@@ -628,11 +628,10 @@ impl Drop for Engine {
 
 #[cfg(test)]
 mod service_stop_tests {
-    use super::{Config, Engine};
-
     #[cfg(windows)]
     #[test]
     fn test_stop_signal_and_dns_handle_are_available() {
+        use super::{Config, Engine};
         let mut cfg = Config::default();
         cfg.doh_enabled = false;
         let mut engine = Engine::new(cfg).unwrap();

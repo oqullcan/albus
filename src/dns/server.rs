@@ -511,7 +511,7 @@ impl DnsServer {
                         }
 
                         // Spawn, don't await: jitter sleep must not stall shutdown handling.
-                        if tick_count % 4 == 0 {
+                        if tick_count.is_multiple_of(4) {
                             tokio::spawn(run_active_canary_probe());
                         }
                     }
@@ -967,10 +967,7 @@ async fn run_active_canary_probe() {
     let probe_res = tokio::time::timeout(std::time::Duration::from_millis(1500), async {
         let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
         let query = build_canary_query().ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::Other,
-                "no secure transaction ID; canary query not sent",
-            )
+            std::io::Error::other("no secure transaction ID; canary query not sent")
         })?;
         sock.send_to(&query, "127.0.0.1:53").await?;
 

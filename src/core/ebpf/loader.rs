@@ -174,7 +174,7 @@ impl BpfEngine {
         map_fds.insert("conn_events".to_string(), conn_events_fd);
         map_fds.insert("connections".to_string(), connections_fd);
 
-        let insns = parse_elf_sockops(elf_bytes, &map_fds).map_err(|e| {
+        let insns = parse_elf_sockops(elf_bytes, &map_fds).inspect_err(|_e| {
             for fd in [
                 config_map_fd,
                 target_ports_fd,
@@ -185,11 +185,10 @@ impl BpfEngine {
             ] {
                 close_fd(fd);
             }
-            e
         })?;
 
-        let prog_fd =
-            bpf_load_program(BPF_PROG_TYPE_SOCK_OPS, &insns, "albus_sockops").map_err(|e| {
+        let prog_fd = bpf_load_program(BPF_PROG_TYPE_SOCK_OPS, &insns, "albus_sockops")
+            .inspect_err(|_e| {
                 for fd in [
                     config_map_fd,
                     target_ports_fd,
@@ -200,7 +199,6 @@ impl BpfEngine {
                 ] {
                     close_fd(fd);
                 }
-                e
             })?;
 
         if cgroup_path.is_empty() || !cgroup_path.starts_with('/') || cgroup_path.contains("..") {
@@ -216,7 +214,7 @@ impl BpfEngine {
                 cgroup_path
             )));
         }
-        let cgroup_file = open_cgroup_dir(cgroup_path).map_err(|e| {
+        let cgroup_file = open_cgroup_dir(cgroup_path).inspect_err(|_e| {
             close_fd(prog_fd);
             close_fd(config_map_fd);
             close_fd(target_ports_fd);
@@ -224,7 +222,6 @@ impl BpfEngine {
             close_fd(exclude_ips_v6_fd);
             close_fd(conn_events_fd);
             close_fd(connections_fd);
-            e
         })?;
         let cgroup_fd = cgroup_file.as_raw_fd();
         std::mem::forget(cgroup_file); // keep the fd alive for the attachment
@@ -778,7 +775,7 @@ pub fn parse_elf_sockops(
             "invalid section header count/size: e_shentsize must be 64",
         ));
     }
-    if e_shstrndx >= e_shnum as usize {
+    if e_shstrndx >= e_shnum {
         return Err(Error::new(
             ErrorKind::InvalidData,
             "e_shstrndx out of range",
@@ -793,7 +790,7 @@ pub fn parse_elf_sockops(
             .get(off..end)
             .ok_or_else(|| Error::new(ErrorKind::InvalidData, "section out of bounds"))
     };
-    let table_len = (e_shnum as usize)
+    let table_len = e_shnum
         .checked_mul(e_shentsize)
         .ok_or_else(|| Error::new(ErrorKind::InvalidData, "sh overflow"))?;
     let table_end = e_shoff
@@ -1279,7 +1276,6 @@ mod tests {
 
 #[cfg(test)]
 mod perf_reader_policy_tests {
-    use super::*;
 
     /// Zero readers is an error; partial coverage is degraded; all is ok.
     #[derive(Debug, PartialEq, Eq)]
@@ -1591,6 +1587,7 @@ mod elf_range_tests {
 
 #[cfg(test)]
 mod elf_hardening_tests {
+    use super::*;
 
     struct Sec {
         name: &'static str,

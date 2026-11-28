@@ -616,12 +616,11 @@ impl DnssecValidator {
                     &parent,
                     &parent_keys,
                     now,
-                ) {
-                    if Box::pin(self.chain_to_root(&parent, &parent_key_records, resolver, 0)).await
-                        != ChainVerdict::Fail
-                    {
-                        return true;
-                    }
+                ) && Box::pin(self.chain_to_root(&parent, &parent_key_records, resolver, 0))
+                    .await
+                    != ChainVerdict::Fail
+                {
+                    return true;
                 }
             }
             if current.is_root() {

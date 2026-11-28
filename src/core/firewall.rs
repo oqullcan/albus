@@ -9,7 +9,7 @@ const IP6TABLES_CANDIDATES: &[&str] = &["/usr/sbin/ip6tables", "/sbin/ip6tables"
 const MAX_RULE_DELETE_ITER: usize = 32;
 
 /// True when `path` is safe to exec with the daemon's elevated capabilities.
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 fn helper_is_trusted_with(path: &Path, trusted_uids: &[libc::uid_t]) -> bool {
     helper_trusted_real_path(path, trusted_uids).is_some()
 }
@@ -69,12 +69,12 @@ fn trusted_helper_uids() -> Vec<libc::uid_t> {
     uids
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 fn helper_is_trusted(path: &Path) -> bool {
     helper_is_trusted_with(path, &trusted_helper_uids())
 }
 
-#[cfg(not(unix))]
+#[cfg(all(not(unix), test))]
 fn helper_is_trusted(_path: &Path) -> bool {
     true
 }

@@ -240,11 +240,11 @@ fn render_explicit_flags(
     args: &RunArgs,
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
     let tokens = args.explicit_flags();
-    if tokens.len() % 2 != 0 {
+    if !tokens.len().is_multiple_of(2) {
         return Err("security violation: run flags are not flag/value pairs".into());
     }
     let mut out = String::new();
-    for pair in tokens.chunks_exact(2) {
+    for pair in tokens.as_chunks::<2>().0 {
         let flag = &pair[0];
         let value = &pair[1];
         if !EXPLICIT_FLAG_NAMES.contains(&flag.as_str()) || !safe_flag_token(flag) {
@@ -815,7 +815,7 @@ fn uninstall_service() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
 
     // Revert network state first, before any fallible file operation.
-    let fw_removed = (|| -> usize {
+    let fw_removed = {
         let mut n = 0usize;
         let steps: [(&str, crate::core::firewall::FwCount); 4] = [
             ("unblock_quic", crate::core::firewall::unblock_quic()),
@@ -844,7 +844,7 @@ fn uninstall_service() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             }
         }
         n
-    })();
+    };
     crate::output::ok(&format!("removed {} firewall rule(s)", fw_removed));
     let dns_reverted = match crate::dns::cleanup_system_dns() {
         Ok(true) => {

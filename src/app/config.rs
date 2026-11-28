@@ -390,7 +390,7 @@ impl FsPrivilegeGuard {
                             let _ = libc::setfsuid(uid);
                             let cur_gid = libc::setfsgid(-1i32 as libc::gid_t);
                             let cur_uid = libc::setfsuid(-1i32 as libc::uid_t);
-                            if (cur_gid as u32) != gid as u32 || (cur_uid as u32) != uid as u32 {
+                            if cur_gid as u32 != gid || cur_uid as u32 != uid {
                                 libc::setfsuid(0);
                                 libc::setfsgid(0);
                                 return Self { active: false };
@@ -696,7 +696,7 @@ fn safe_write<P: AsRef<Path>>(path: P, content: &str) -> std::io::Result<()> {
     // Both platforms use atomic temp+rename to avoid truncate-before-authz.
     #[cfg(unix)]
     {
-        return atomic_safe_write(p, content, is_system_path);
+        atomic_safe_write(p, content, is_system_path)
     }
     #[cfg(windows)]
     {
@@ -1090,15 +1090,6 @@ pub fn validate_cgroup_path(path: &str) -> Result<(), Box<dyn std::error::Error 
         }
     }
     Ok(())
-}
-
-/// Test-only re-export of the cgroup path validator.
-#[cfg(test)]
-#[cfg(unix)]
-pub(crate) fn validate_cgroup_path_for_test(
-    path: &str,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    validate_cgroup_path(path)
 }
 
 impl Config {

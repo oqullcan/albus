@@ -78,7 +78,7 @@ impl RawSocket {
     ) -> Result<usize> {
         let pkt = build_packet_stack_opts(conn, payload, ttl, bad_checksum);
         // An oversize build yields an empty packet; sending it would falsely report success.
-        if pkt.len() == 0 {
+        if pkt.is_empty() {
             return Err(Error::other(format!(
                 "oversize fake payload ({} bytes) exceeds stack packet cap",
                 payload.len()

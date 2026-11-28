@@ -21,7 +21,7 @@ fn parse_restore_mss(s: &str) -> Result<u16, String> {
     let v: u16 = s
         .parse()
         .map_err(|_| format!("invalid restore_mss {}", s))?;
-    if v != 0 && (v < 64 || v > 1460) {
+    if v != 0 && !(64..=1460).contains(&v) {
         return Err(format!(
             "invalid restore_mss {} (expected 0 or 64..=1460)",
             s

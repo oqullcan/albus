@@ -129,8 +129,7 @@ fn atomic_write_nofollow(path: &Path, content: &str) -> std::io::Result<()> {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 nonce += 1;
                 if nonce > 64 {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::Other,
+                    return Err(std::io::Error::other(
                         "could not find a free temporary name next to the target",
                     ));
                 }
@@ -200,7 +199,7 @@ pub fn ensure_resolver_backup_at(target: &Path, backup: &Path) -> std::io::Resul
         }
     }
     let content = read_nofollow(target)?;
-    atomic_write_nofollow(&backup, &content)
+    atomic_write_nofollow(backup, &content)
 }
 
 /// Reads a file only if its owner is `must_be_owned_by`.
@@ -351,13 +350,13 @@ pub fn restore_system_dns_from_backup(
     // Prefer the out-of-band backup; the in-file copy may be lost to truncation.
     if let Ok(original) = read_owned_file(backup, backup_owner) {
         if !original.trim().is_empty() {
-            atomic_write_nofollow(&target, &original)?;
-            let _ = fs::remove_file(&backup);
+            atomic_write_nofollow(target, &original)?;
+            let _ = fs::remove_file(backup);
             return Ok(());
         }
     }
 
-    let content = read_nofollow(&target)?;
+    let content = read_nofollow(target)?;
     let mut new_lines = Vec::new();
 
     for line in content.lines() {
@@ -381,7 +380,7 @@ pub fn restore_system_dns_from_backup(
 
     let mut out = new_lines.join("\n");
     out.push('\n');
-    atomic_write_nofollow(&target, &out)
+    atomic_write_nofollow(target, &out)
 }
 
 /// Detects leftover albus configuration and restores the original state.

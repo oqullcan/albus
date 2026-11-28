@@ -203,7 +203,7 @@ pub fn inspect_service_account() -> Option<ServiceAccountCheck> {
         let supplementary_groups = {
             let mut buf: Vec<libc::gid_t> = vec![0; 32];
             // "albus\0" has no interior NUL, so this cannot fail.
-            let c_name = std::ffi::CStr::from_bytes_with_nul(b"albus\0").expect("literal");
+            let c_name = c"albus";
             loop {
                 let mut n: libc::c_int = buf.len() as libc::c_int;
                 let rc =
@@ -385,11 +385,7 @@ pub fn have_sock_ops() -> bool {
         }
     }
 
-    if !is_cgroup_v2("/sys/fs/cgroup") {
-        return false;
-    }
-
-    true
+    is_cgroup_v2("/sys/fs/cgroup")
 }
 
 pub fn list_active_interfaces() -> Vec<String> {
