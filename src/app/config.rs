@@ -700,7 +700,7 @@ fn safe_write<P: AsRef<Path>>(path: P, content: &str) -> std::io::Result<()> {
     }
     #[cfg(windows)]
     {
-        return win::atomic_write(p, content);
+        win::atomic_write(p, content)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -2033,7 +2033,7 @@ mod windows_security_tests {
             base.display()
         );
         assert!(
-            base.parent().map_or(false, |p| p.ends_with("ProgramData")),
+            base.parent().is_some_and(|p| p.ends_with("ProgramData")),
             "pinned base must live under ProgramData: {}",
             base.display()
         );

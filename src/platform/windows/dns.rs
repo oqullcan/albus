@@ -239,7 +239,7 @@ pub(crate) fn dacl_grants(dacl: *mut ACL, mask: u32, want_trusted: bool) -> Resu
             continue; // deny/audit ACEs do not grant rights
         }
         let allowed = unsafe { &*(ace as *const ACCESS_ALLOWED_ACE) };
-        let sid = std::ptr::addr_of!((*allowed).SidStart) as PSID;
+        let sid = std::ptr::addr_of!(allowed.SidStart) as PSID;
         if is_trusted_sid(sid) == want_trusted && allowed.Mask & mask != 0 {
             return Ok(true);
         }
@@ -281,7 +281,7 @@ fn open_no_follow_raw(path: &Path, opts: &OpenOptions, directory: bool) -> Resul
 
 pub(crate) fn open_no_follow(path: &Path, opts: &OpenOptions) -> Result<File> {
     let file = open_no_follow_raw(path, opts, false)?;
-    let handle = file.as_raw_handle() as *mut std::ffi::c_void;
+    let handle = file.as_raw_handle();
     let mut owner: PSID = std::ptr::null_mut();
     let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
     let rc = unsafe {
@@ -324,7 +324,7 @@ pub(crate) fn path_acl_grants_untrusted(path: &Path, mask: u32, directory: bool)
     let mut dacl: *mut ACL = std::ptr::null_mut();
     let rc = unsafe {
         GetSecurityInfo(
-            file.as_raw_handle() as *mut std::ffi::c_void,
+            file.as_raw_handle(),
             SE_FILE_OBJECT,
             DACL_SECURITY_INFORMATION,
             std::ptr::null_mut(),

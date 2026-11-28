@@ -84,11 +84,11 @@ fn put_be32(b: &mut [u8], off: usize, v: u32) {
 }
 
 fn sum_bytes(mut sum: u32, data: &[u8]) -> u32 {
-    let mut chunks = data.chunks_exact(2);
-    for c in &mut chunks {
-        sum += u16::from_be_bytes([c[0], c[1]]) as u32;
+    let (chunks, rest) = data.as_chunks::<2>();
+    for c in chunks {
+        sum += u16::from_be_bytes(*c) as u32;
     }
-    if let [last] = chunks.remainder() {
+    if let [last] = rest {
         sum += (*last as u32) << 8;
     }
     sum
@@ -120,8 +120,8 @@ fn pseudo_sum_v4(src: [u8; 4], dst: [u8; 4], proto: u8, len: u16) -> u32 {
 fn pseudo_sum_v6(src: [u8; 16], dst: [u8; 16], proto: u8, len: u32) -> u32 {
     let mut sum = sum_bytes(0, &src);
     sum = sum_bytes(sum, &dst);
-    sum += (len >> 16) as u32;
-    sum += (len & 0xFFFF) as u32;
+    sum += len >> 16;
+    sum += len & 0xFFFF;
     sum += proto as u32;
     sum
 }

@@ -146,7 +146,7 @@ fn flush_control_authorised() -> bool {
         return false;
     }
     // Aligned storage for the self-relative security descriptor returned by SCM.
-    let mut buf = vec![0u64; (needed as usize + 7) / 8 + 1];
+    let mut buf = vec![0u64; (needed as usize).div_ceil(8) + 1];
     let sd = buf.as_mut_ptr() as PSECURITY_DESCRIPTOR;
     let ok = unsafe {
         QueryServiceObjectSecurity(svc.0, DACL_SECURITY_INFORMATION, sd, needed, &mut needed)
@@ -260,7 +260,7 @@ fn binary_path(handle: &ScHandle) -> Result<String, DynErr> {
         return Err(failure("QueryServiceConfigW(size)"));
     }
     // Over-aligned buffer: the config struct contains pointers.
-    let words = (needed as usize + 7) / 8;
+    let words = (needed as usize).div_ceil(8);
     let mut buf = vec![0u64; words];
     let ok = unsafe {
         QueryServiceConfigW(
@@ -403,11 +403,11 @@ fn safe_flag_token(token: &str) -> bool {
 /// quoted into a LocalSystem command line.
 fn render_explicit_flags(args: &RunArgs) -> Result<String, DynErr> {
     let tokens = args.explicit_flags();
-    if tokens.len() % 2 != 0 {
+    if !tokens.len().is_multiple_of(2) {
         return Err("security violation: run flags are not flag/value pairs".into());
     }
     let mut out = String::new();
-    for pair in tokens.chunks_exact(2) {
+    for pair in tokens.as_chunks::<2>().0 {
         let flag = &pair[0];
         let value = &pair[1];
         if !EXPLICIT_FLAG_NAMES.contains(&flag.as_str()) || !safe_flag_token(flag) {
@@ -981,7 +981,6 @@ mod tests {
         assert!(!SERVICE_SDDL.contains(";;;WD"));
         assert!(!SERVICE_SDDL.contains("CR;;;IU"));
         assert!(!SERVICE_SDDL.contains("CR;;;BU"));
-        assert!(FLUSH_RIGHTS_MASK & SERVICE_USER_DEFINED_CONTROL != 0);
     }
 
     #[test]

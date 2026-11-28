@@ -634,8 +634,10 @@ mod service_stop_tests {
     #[test]
     fn test_stop_signal_and_dns_handle_are_available() {
         use super::{Config, Engine};
-        let mut cfg = Config::default();
-        cfg.doh_enabled = false;
+        let cfg = Config {
+            doh_enabled: false,
+            ..Default::default()
+        };
         let mut engine = Engine::new(cfg).unwrap();
         let (tx, rx) = tokio::sync::watch::channel(false);
         engine.set_stop_receiver(rx);

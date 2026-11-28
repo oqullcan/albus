@@ -111,6 +111,8 @@ pub struct Api {
 unsafe impl Send for Api {}
 unsafe impl Sync for Api {}
 
+// The WinDivert handle is owned by Api/HandleGuard; Rust never dereferences it.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 impl Api {
     pub fn load() -> std::io::Result<Self> {
         let dll = ensure_runtime_files()?;
@@ -498,7 +500,7 @@ mod asset_hash_tests {
         }
         padded.extend_from_slice(&((data.len() as u64) * 8).to_be_bytes());
 
-        for chunk in padded.chunks_exact(64) {
+        for chunk in padded.as_chunks::<64>().0 {
             let mut w = [0u32; 64];
             for (i, word) in w[..16].iter_mut().enumerate() {
                 *word = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
@@ -585,7 +587,7 @@ mod tests {
         let mut a = WinDivertAddress::zeroed();
         assert_eq!(a.layer(), 0);
         // Layer byte 0, event byte 1, flags byte starts at bit 16.
-        a.flags = (0u32) | (1 << 17) | (1 << 20); // outbound | IPv6
+        a.flags = (1 << 17) | (1 << 20); // outbound | IPv6
         assert!(a.outbound());
         assert!(a.ipv6());
         assert!(!a.loopback());
