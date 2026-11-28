@@ -26,6 +26,9 @@ const CANARY_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// One shared budget for UDP queries and TCP client connections.
 pub(crate) const MAX_CONCURRENT_DNS_TASKS: usize = 512;
+/// TCP clients get a small separate budget so a local connection flood cannot
+/// shed UDP queries through the shared resolver budget.
+const MAX_CONCURRENT_TCP_CLIENTS: usize = 64;
 /// TCP DNS frames larger than a normal UDP buffer are refused outright.
 const MAX_TCP_QUERY_BYTES: usize = 4096;
 const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -225,6 +228,13 @@ pub(crate) fn is_transient_recv_error(e: &std::io::Error) -> bool {
     )
 }
 
+/// `accept` failures that only mean "try again": descriptor exhaustion on
+/// Linux (EMFILE/ENFILE), an aborted connection (ECONNABORTED/WSAECONNRESET)
+/// or a signal interrupt (EINTR).
+fn transient_accept_error(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(24 | 23 | 103 | 4 | 10053))
+}
+
 use super::cache::DnsCache;
 use super::dnssec::{DnssecState, DnssecValidator};
 use super::doh::DoHResolver;
@@ -240,7 +250,12 @@ struct QueryState {
     ip_queue: Arc<std::sync::Mutex<IpQueue>>,
     block_ipv6: bool,
     dnssec: bool,
+    /// UDP query budget (512), kept in the state only so the test can prove
+    /// TCP saturation does not consume it; the UDP loop owns its own Arc.
+    #[cfg(test)]
     semaphore: Arc<Semaphore>,
+    /// Separate, smaller budget held for the lifetime of each TCP client.
+    tcp_semaphore: Arc<Semaphore>,
 }
 
 fn servfail_response(query: &[u8]) -> Vec<u8> {
@@ -493,7 +508,7 @@ async fn write_tcp_response<W: AsyncWrite + Unpin>(
 async fn serve_tcp_connection(stream: TcpStream, state: Arc<QueryState>) {
     // Hold the shared slot for the whole connection so idle clients cannot
     // bypass the concurrency budget that UDP queries also respect.
-    let _permit = match state.semaphore.clone().try_acquire_owned() {
+    let _permit = match state.tcp_semaphore.clone().try_acquire_owned() {
         Ok(permit) => permit,
         Err(_) => return,
     };
@@ -714,6 +729,7 @@ impl DnsServer {
         let resolver = self.resolver.with_ech_upgraded(&self.ech_cache).await;
         resolver.spawn_pq_probe();
         let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_DNS_TASKS));
+        let tcp_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_TCP_CLIENTS));
         let state = Arc::new(QueryState {
             resolver: resolver.clone(),
             cache: self.cache.clone(),
@@ -721,7 +737,9 @@ impl DnsServer {
             ip_queue: self.ip_queue.clone(),
             block_ipv6: self.block_ipv6,
             dnssec: self.dnssec,
+            #[cfg(test)]
             semaphore: semaphore.clone(),
+            tcp_semaphore,
         });
         let mut shutdown_rx = self.shutdown_tx.subscribe();
 
@@ -849,7 +867,12 @@ impl DnsServer {
                                 });
                             }
                             Err(e) => {
-                                error!("TCP accept error: {}", e);
+                                if transient_accept_error(&e) {
+                                    debug!("transient TCP accept error, retrying: {}", e);
+                                    tokio::time::sleep(Duration::from_millis(100)).await;
+                                    continue;
+                                }
+                                error!("permanent TCP accept error, stopping listener: {}", e);
                                 break;
                             }
                         }
@@ -1856,7 +1879,7 @@ mod tcp_tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::Semaphore;
 
-    fn query_state_with_permits(permits: usize) -> Arc<QueryState> {
+    fn query_state_with_tcp_permits(permits: usize) -> Arc<QueryState> {
         let server = DnsServer::new("cloudflare", &[], false, false, false).expect("server");
         Arc::new(QueryState {
             resolver: server.resolver,
@@ -1865,12 +1888,49 @@ mod tcp_tests {
             ip_queue: server.ip_queue.clone(),
             block_ipv6: server.block_ipv6,
             dnssec: server.dnssec,
-            semaphore: Arc::new(Semaphore::new(permits)),
+            semaphore: Arc::new(Semaphore::new(4)),
+            tcp_semaphore: Arc::new(Semaphore::new(permits)),
         })
     }
 
     fn query_state() -> Arc<QueryState> {
-        query_state_with_permits(4)
+        query_state_with_tcp_permits(4)
+    }
+
+    #[test]
+    fn accept_error_classification_distinguishes_transient_from_permanent() {
+        for code in [24, 23, 103, 4, 10053] {
+            let error = std::io::Error::from_raw_os_error(code);
+            assert!(
+                transient_accept_error(&error),
+                "errno {code} is a transient accept failure"
+            );
+        }
+        let permanent = std::io::Error::from_raw_os_error(22);
+        assert!(!transient_accept_error(&permanent));
+    }
+
+    #[tokio::test]
+    async fn saturated_tcp_pool_does_not_consume_udp_budget() {
+        let state = query_state_with_tcp_permits(1);
+        let _tcp_permit = state
+            .tcp_semaphore
+            .clone()
+            .try_acquire_owned()
+            .expect("hold the only TCP permit");
+        let udp_permit = state
+            .semaphore
+            .clone()
+            .try_acquire_owned()
+            .expect("UDP must keep its own budget");
+        let query = build_canary_query().expect("canary query");
+        let response = resolve_query(&state, query.clone()).await;
+        assert_eq!(
+            response,
+            build_canary_response(&query, Ipv4Addr::new(127, 0, 0, 99)),
+            "UDP query must still be answered while TCP pool is exhausted"
+        );
+        drop(udp_permit);
     }
 
     #[test]
@@ -1967,8 +2027,8 @@ mod tcp_tests {
     }
 
     #[tokio::test]
-    async fn tcp_connection_beyond_the_shared_budget_is_closed_without_reply() {
-        let state = query_state_with_permits(1);
+    async fn tcp_connection_beyond_tcp_budget_is_closed_without_reply() {
+        let state = query_state_with_tcp_permits(1);
         let query = build_canary_query().expect("canary query");
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
