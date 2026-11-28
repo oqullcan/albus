@@ -9,7 +9,7 @@ name: security-gates
 #   Owner: re-review and rotate these SHAs from the allowlist on every update.
 on:
   push:
-    branches: [master]
+    branches: [master, dev]
   pull_request:
     branches: [master]
 
