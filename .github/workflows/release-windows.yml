@@ -1,0 +1,54 @@
+name: release-windows
+
+# Manual release of the Windows binary. Third-party `uses:` refs are pinned to
+# reviewed 40-char commit SHAs; the repo lint in security-gates.yml enforces this.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag, e.g. v2.3.0"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    # Only the publish step needs write access; the build stays read-only.
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - name: Build release binary
+        shell: pwsh
+        run: cargo build --release --locked
+
+      # No code-signing secret is configured: this release is intentionally
+      # unsigned. Consumers must verify SHA256SUMS before running.
+      - name: Produce checksums
+        shell: bash
+        run: |
+          test -f target/release/albus.exe
+          cd target/release
+          sha256sum albus.exe > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Publish release assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" target/release/albus.exe target/release/SHA256SUMS --clobber
+          else
+            gh release create "$TAG" target/release/albus.exe target/release/SHA256SUMS \
+              --title "Windows $TAG (unsigned)" \
+              --notes "Windows build of $TAG. This binary is UNSIGNED (no code-signing secret is configured); verify SHA256SUMS before running."
+          fi

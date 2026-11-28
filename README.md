@@ -39,7 +39,9 @@ To run in the foreground instead, stop the service first:
 
 Requirements: Administrator rights; WinDivert 2.2.2 DLL and driver are embedded
 in the binary, so nothing extra is shipped beside it. Building from source needs
-MinGW (`gcc.exe`) in `PATH` for the crypto dependencies.
+MinGW (`gcc.exe`) in `PATH` for the crypto dependencies. GitHub release binaries
+are **unsigned** (no code-signing secret is configured in CI); verify the
+published `SHA256SUMS` before running them.
 
 1. Copy the binary to `C:\Program Files\albus\albus.exe`.
 2. From an elevated terminal:
