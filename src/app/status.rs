@@ -4,7 +4,6 @@ use crate::core::ebpf::features::{
     has_service_privileges, have_sock_ops, is_cgroup_v2, is_root, service_uid,
 };
 use std::env;
-use std::process::Command;
 
 pub fn handle_status_command(json: bool) {
     if json {
@@ -34,8 +33,6 @@ pub fn show_status() {
 }
 
 fn verified_albus_process() -> bool {
-    use std::os::unix::fs::MetadataExt;
-
     let self_exe = std::env::current_exe().ok();
     let my_pid = std::process::id();
 

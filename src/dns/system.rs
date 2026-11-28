@@ -1,7 +1,7 @@
 //! linux resolver configuration manager modifying /etc/resolv.conf and systemd-resolved links.
 
 use std::fs;
-use std::io::Result;
+use std::io::{Error, Result};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 

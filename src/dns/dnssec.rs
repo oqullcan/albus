@@ -33,7 +33,6 @@ enum FetchOutcome {
 }
 
 /// Chain verdict: full validation, unsigned island, unproven unsigned, or failure.
-
 /// Outcome of authenticating a delegation-denial proof.
 #[derive(Debug, PartialEq, Eq)]
 enum DenialVerdict {

@@ -2,7 +2,7 @@
 
 use std::path::Path;
 use std::process::Command;
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 const IPTABLES_CANDIDATES: &[&str] = &["/usr/sbin/iptables", "/sbin/iptables"];
 const IP6TABLES_CANDIDATES: &[&str] = &["/usr/sbin/ip6tables", "/sbin/ip6tables"];
@@ -902,7 +902,7 @@ mod helper_identity_tests {
         let bad = f.path("bad");
         std::fs::write(&bad, b"#!/bin/true\n").expect("write");
         set_mode(&bad, 0o755);
-        let bad_s = bad.to_string_lossy().to_string();
+        let _bad_s = bad.to_string_lossy().to_string();
         // Use a writable ancestor; untrusted-owner setup needs root.
         let untrusted_dir = f.path("loose");
         std::fs::create_dir_all(&untrusted_dir).expect("dir");

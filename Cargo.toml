@@ -21,9 +21,6 @@ libc = "0.2"
 webpki-roots = "1.0"
 getrandom = "0.2"
 
-[target.'cfg(target_os = "linux")'.build-dependencies]
-cc = "1.1"
-
 # Windows backend: WinDivert is loaded dynamically at runtime (no import
 # library, no build-time linking) so the GNU and MSVC toolchains both work.
 [target.'cfg(windows)'.dependencies]

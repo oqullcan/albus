@@ -515,8 +515,6 @@ fn converge_service_dir(
     dir: &Path,
     owner: Option<(libc::uid_t, libc::gid_t)>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    use std::os::unix::fs::PermissionsExt;
-
     reject_symlink_chain(dir)?;
 
     if !dir.exists() {
@@ -1054,7 +1052,6 @@ mod install_hardening_tests {
     #[cfg(unix)]
     #[test]
     fn test_installed_mode_ok_rejects_writable_modes() {
-        use std::os::unix::fs::PermissionsExt;
         for ok in [0o755u32, 0o750, 0o700, 0o555, 0o544] {
             assert!(installed_mode_ok(ok), "{:04o} must be accepted", ok);
         }
@@ -1411,7 +1408,7 @@ mod service_user_validation_tests {
         ];
         for account in cases {
             assert!(
-                service_user_action(false, Some(account)).is_err(),
+                service_user_action(false, Some(account.clone())).is_err(),
                 "non-dedicated account must be refused on probe failure: {:?}",
                 account
             );

@@ -773,7 +773,6 @@ static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 fn atomic_write_temp(parent: &Path, content: &str) -> std::io::Result<PathBuf> {
     use std::io::Write;
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::{AsRawFd, FromRawFd};
 
     let id = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

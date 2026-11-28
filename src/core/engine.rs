@@ -628,7 +628,7 @@ impl Drop for Engine {
 
 #[cfg(test)]
 mod service_stop_tests {
-    use super::*;
+    use super::{Config, Engine};
 
     #[cfg(windows)]
     #[test]

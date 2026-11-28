@@ -5,7 +5,7 @@ use std::fs::{self, File};
 use std::io::{Error, ErrorKind, Result};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, RawFd};
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 pub const BPF_MAP_CREATE: u32 = 0;
 pub const BPF_MAP_UPDATE_ELEM: u32 = 2;
@@ -1591,7 +1591,6 @@ mod elf_range_tests {
 
 #[cfg(test)]
 mod elf_hardening_tests {
-    use super::*;
 
     struct Sec {
         name: &'static str,

@@ -238,7 +238,7 @@ pub(crate) fn dacl_grants(dacl: *mut ACL, mask: u32, want_trusted: bool) -> Resu
             continue; // deny/audit ACEs do not grant rights
         }
         let allowed = unsafe { &*(ace as *const ACCESS_ALLOWED_ACE) };
-        let sid = unsafe { std::ptr::addr_of!((*allowed).SidStart) } as PSID;
+        let sid = std::ptr::addr_of!((*allowed).SidStart) as PSID;
         if is_trusted_sid(sid) == want_trusted && allowed.Mask & mask != 0 {
             return Ok(true);
         }

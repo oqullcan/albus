@@ -9,7 +9,6 @@ use tracing::{info, warn};
 
 use super::loader::{BpfConfig, BpfEngine, BpfMapHandles, RawConnEvent};
 use crate::core::autottl::AutoTtlEstimator;
-use crate::core::fake::clienthello::{build_fake_client_hello, FAKE_TLS_CLIENT_HELLO};
 use crate::core::rawsock::{ConnInfo, RawSocket};
 use crate::dns::server::DnsServer;
 
