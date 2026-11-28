@@ -1780,7 +1780,12 @@ mod elf_hardening_tests {
         let build = || {
             make_elf(
                 64,
-                &with_null(vec![Sec::code("sockops"), Sec::symtab(3), Sec::strtab()]),
+                &with_null(vec![
+                    Sec::code("sockops"),
+                    Sec::symtab(3),
+                    Sec::strtab(),
+                    Sec::rela(),
+                ]),
             )
         };
 

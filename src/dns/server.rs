@@ -206,9 +206,13 @@ impl Drop for CanaryDoneGuard {
     }
 }
 
-/// A UDP reset from a vanished client is transient.
+/// An ICMP port-unreachable from a vanished peer is transient. Windows reports
+/// it as `ConnectionReset` (WSAECONNRESET), Linux as `ConnectionRefused`.
 pub(crate) fn is_transient_recv_error(e: &std::io::Error) -> bool {
-    e.kind() == std::io::ErrorKind::ConnectionReset
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionRefused
+    )
 }
 
 use super::cache::DnsCache;
@@ -1605,9 +1609,11 @@ mod admission_control_tests {
 mod udp_reset_tests {
     #[test]
     fn test_connection_reset_is_ignored_before_breaking_the_loop() {
-        let reset = std::io::Error::from_raw_os_error(10054);
-        let other = std::io::Error::from_raw_os_error(5);
+        let reset = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset");
+        let refused = std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused");
+        let other = std::io::Error::new(std::io::ErrorKind::Other, "other");
         assert!(super::is_transient_recv_error(&reset));
+        assert!(super::is_transient_recv_error(&refused));
         assert!(!super::is_transient_recv_error(&other));
     }
 }
