@@ -1611,7 +1611,7 @@ mod udp_reset_tests {
     fn test_connection_reset_is_ignored_before_breaking_the_loop() {
         let reset = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset");
         let refused = std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused");
-        let other = std::io::Error::new(std::io::ErrorKind::Other, "other");
+        let other = std::io::Error::other("other");
         assert!(super::is_transient_recv_error(&reset));
         assert!(super::is_transient_recv_error(&refused));
         assert!(!super::is_transient_recv_error(&other));
