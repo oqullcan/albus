@@ -620,6 +620,17 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
+# Hardening below was added without runtime verification on the build host.
+# Each directive must be checked on a real systemd machine (service start,
+# BPF attach, raw socket, DNS rewrite); revert any directive that breaks it.
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK AF_PACKET
+RestrictNamespaces=true
+LockPersonality=true
+# eBPF needs bpf() and perf_event_open() beyond the @system-service set.
+SystemCallFilter=@system-service bpf perf_event_open
 # W2-01: this was the whole host /run. Under ProtectSystem=strict the
 # ReadWritePaths entries are the ONLY writable subtrees, and CAP_DAC_OVERRIDE
 # is in both capability lists, so granting all of /run removed the ownership
@@ -925,6 +936,46 @@ fn stop_service() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hardened_unit() -> String {
+        build_unit_content("/usr/local/bin/albus run", "/usr/local/bin/albus cleanup")
+    }
+
+    #[test]
+    fn unit_protects_kernel_tunables() {
+        assert!(hardened_unit().contains("ProtectKernelTunables=true\n"));
+    }
+
+    #[test]
+    fn unit_protects_kernel_modules() {
+        assert!(hardened_unit().contains("ProtectKernelModules=true\n"));
+    }
+
+    #[test]
+    fn unit_protects_control_groups() {
+        assert!(hardened_unit().contains("ProtectControlGroups=true\n"));
+    }
+
+    #[test]
+    fn unit_restricts_address_families() {
+        assert!(hardened_unit()
+            .contains("RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK AF_PACKET\n"));
+    }
+
+    #[test]
+    fn unit_restricts_namespaces() {
+        assert!(hardened_unit().contains("RestrictNamespaces=true\n"));
+    }
+
+    #[test]
+    fn unit_locks_personality() {
+        assert!(hardened_unit().contains("LockPersonality=true\n"));
+    }
+
+    #[test]
+    fn unit_filters_syscalls_but_allows_ebpf() {
+        assert!(hardened_unit().contains("SystemCallFilter=@system-service bpf perf_event_open\n"));
+    }
 
     #[test]
     fn test_unit_content_rootless() {
