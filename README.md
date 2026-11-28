@@ -171,4 +171,5 @@ Kernel 5.10+ with cgroup v2 is required. The Quickshell panel files
 
 ## License
 
-GPL-3.0. WinDivert is LGPL-3.0 (`vendor/windivert/LICENSE`). Version 2.3.0.
+GPL-3.0. WinDivert is dual-licensed LGPL-3.0 or GPL-2.0; albus uses the
+LGPL-3.0 option (`vendor/windivert/LICENSE`). Version 2.3.0.
