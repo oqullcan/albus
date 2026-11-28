@@ -9,8 +9,9 @@ DPI bypass with a hardened DNS resolver. A loopback resolver at `127.0.0.1:53`
 forwards queries over DoH, while the packet engine injects fake TLS ClientHello
 packets with a low TTL so a middlebox sees a decoy and the real connection
 survives. Linux uses eBPF sock_ops plus raw sockets; Windows uses WinDivert.
-One binary, one CLI, no tray panel, and a Windows service managed only from
-the CLI.
+One binary, one CLI, no system-tray application, and a Windows service managed
+only from the CLI. `Panel.qml` / `BarWidget.qml` are an optional Quickshell bar
+widget package, not a tray panel; they ship separately from the daemon.
 
 ## Layout
 
