@@ -20,10 +20,12 @@ const DNS_RESTORE_GRACE: Duration = Duration::from_millis(250);
 mod restore_hook {
     use std::cell::RefCell;
 
+    type RestoreHook = Box<dyn Fn() -> Result<(), String>>;
+
     thread_local! {
         /// Test-only replacement for the platform DNS restore. Each unit test
         /// runs on its own thread, so hooks cannot leak between tests.
-        pub(super) static RESTORE: RefCell<Option<Box<dyn Fn() -> Result<(), String>>>> =
+        pub(super) static RESTORE: RefCell<Option<RestoreHook>> =
             const { RefCell::new(None) };
     }
 }
@@ -779,13 +781,14 @@ mod shutdown_guard_tests {
     use std::rc::Rc;
 
     fn test_cfg() -> Config {
-        let mut cfg = Config::default();
-        cfg.doh_enabled = false; // no listener bind / host DNS write in tests
-        cfg.kill_switch = false;
-        cfg.network_lockdown = false; // avoids touching the OS firewall backend
-        cfg.block_quic = false;
-        cfg.block_stun = false;
-        cfg
+        Config {
+            doh_enabled: false, // no listener bind / host DNS write in tests
+            kill_switch: false,
+            network_lockdown: false, // avoids touching the OS firewall backend
+            block_quic: false,
+            block_stun: false,
+            ..Default::default()
+        }
     }
 
     fn set_restore_hook(hook: Box<dyn Fn() -> Result<(), String>>) {

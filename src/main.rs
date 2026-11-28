@@ -280,9 +280,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("albus_main_flags_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.json");
-        let mut base = Config::default();
-        base.mss = 350;
-        base.network_lockdown = false;
+        let base = Config {
+            mss: 350,
+            network_lockdown: false,
+            ..Default::default()
+        };
         write_config(&path, &base);
 
         let args = run_args_with(&path, &["--mss", "500", "--network-lockdown", "true"]);
@@ -306,9 +308,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("albus_main_no_flags_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.json");
-        let mut base = Config::default();
-        base.mss = 420;
-        base.network_lockdown = true;
+        let base = Config {
+            mss: 420,
+            network_lockdown: true,
+            ..Default::default()
+        };
         write_config(&path, &base);
 
         let args = run_args_with(&path, &[]);

@@ -481,10 +481,12 @@ mod tests {
     #[test]
     fn absent_run_flags_preserve_loaded_values() {
         let args = run_args(&["albus", "run"]);
-        let mut cfg = crate::app::config::Config::default();
-        cfg.mss = 420;
-        cfg.network_lockdown = true;
-        cfg.fake_sni = Some("example.com".to_string());
+        let mut cfg = crate::app::config::Config {
+            mss: 420,
+            network_lockdown: true,
+            fake_sni: Some("example.com".to_string()),
+            ..Default::default()
+        };
         let before = serde_json::to_string(&cfg).unwrap();
         args.apply_overrides(&mut cfg);
         assert_eq!(before, serde_json::to_string(&cfg).unwrap());
@@ -520,6 +522,6 @@ mod tests {
         );
         assert_eq!(a.mss, 500);
         assert_eq!(a.ports, vec![443, 8443]);
-        assert_eq!(a.network_lockdown, true);
+        assert!(a.network_lockdown);
     }
 }

@@ -1554,29 +1554,41 @@ mod tests {
     #[test]
     fn test_restore_bounds_fp08() {
         assert!(Config::default().validate().is_ok());
-        let mut bad = Config::default();
-        bad.restore_after_bytes = 0;
+        let bad = Config {
+            restore_after_bytes: 0,
+            ..Default::default()
+        };
         assert!(bad.validate().is_err());
-        let mut bad = Config::default();
-        bad.restore_mss = 1;
+        let bad = Config {
+            restore_mss: 1,
+            ..Default::default()
+        };
         assert!(bad.validate().is_err());
-        let mut bad = Config::default();
-        bad.restore_mss = 65535;
+        let bad = Config {
+            restore_mss: 65535,
+            ..Default::default()
+        };
         assert!(bad.validate().is_err());
-        let mut ok = Config::default();
-        ok.restore_after_bytes = 600;
-        ok.restore_mss = 0;
+        let ok = Config {
+            restore_after_bytes: 600,
+            restore_mss: 0,
+            ..Default::default()
+        };
         assert!(ok.validate().is_ok());
-        let mut ok = Config::default();
-        ok.restore_after_bytes = 64;
-        ok.restore_mss = 1460;
+        let ok = Config {
+            restore_after_bytes: 64,
+            restore_mss: 1460,
+            ..Default::default()
+        };
         assert!(ok.validate().is_ok());
     }
 
     #[test]
     fn test_bootstrap_ip_count_is_bounded() {
-        let mut cfg = Config::default();
-        cfg.doh_bootstrap_ips = (0..64).map(|i| Ipv4Addr::new(1, 1, i as u8, 1)).collect();
+        let mut cfg = Config {
+            doh_bootstrap_ips: (0..64).map(|i| Ipv4Addr::new(1, 1, i as u8, 1)).collect(),
+            ..Default::default()
+        };
         assert!(
             cfg.validate().is_ok(),
             "64 distinct bootstrap IPs must fit the BPF exclude map"
@@ -1761,15 +1773,13 @@ mod config_load_failure_tests {
     /// The default must not weaken a configured fail-closed policy.
     #[test]
     fn test_the_default_is_never_more_permissive_than_configured_lockdown() {
-        assert_eq!(
-            Config::default().network_lockdown,
-            false,
+        assert!(
+            !Config::default().network_lockdown,
             "if this ever becomes true, the downgrade reasoning in PRIV-01 changes \\
              and this test must be revisited"
         );
-        assert_eq!(
+        assert!(
             Config::default().dnssec,
-            true,
             "every other default field is expected to be at least as protective \
              as a configured state"
         );

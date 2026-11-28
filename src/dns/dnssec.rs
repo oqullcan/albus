@@ -1710,7 +1710,7 @@ mod delegation_denial_tests {
             )),
         );
         assert!(
-            nsec_shape(&[soa.clone()], RecordType::DS).is_none(),
+            nsec_shape(std::slice::from_ref(&soa), RecordType::DS).is_none(),
             "an SOA carries no NSEC bitmap, so it cannot be a denial shape"
         );
         assert!(

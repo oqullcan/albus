@@ -1447,8 +1447,8 @@ mod elf_range_tests {
         e[16..18].copy_from_slice(&1u16.to_le_bytes()); // e_type ET_REL
         e[18..20].copy_from_slice(&62u16.to_le_bytes()); // e_machine
         e[20..24].copy_from_slice(&1u32.to_le_bytes()); // e_version
-        e[40..48].copy_from_slice(&(shoff as u64).to_le_bytes()); // e_shoff
-        e[52..54].copy_from_slice(&(shnum as u16).to_le_bytes()); // e_shnum
+        e[40..48].copy_from_slice(&shoff.to_le_bytes()); // e_shoff
+        e[52..54].copy_from_slice(&shnum.to_le_bytes()); // e_shnum
         e[58..60].copy_from_slice(&shstrndx.to_le_bytes()); // e_shstrndx
         e[60..62].copy_from_slice(&shentsize.to_le_bytes()); // e_shentsize
         e

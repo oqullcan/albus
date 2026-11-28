@@ -433,10 +433,7 @@ mod map_handle_lifecycle_tests {
         assert!(m.map_handles.is_none(), "precondition: nothing published");
 
         let r = m.commit_start(handles(), |_h| {
-            Err(io::Error::new(
-                io::ErrorKind::Other,
-                "synthetic push failure",
-            ))
+            Err(io::Error::other("synthetic push failure"))
         });
 
         assert!(r.is_err(), "the failing push must surface");
@@ -451,10 +448,7 @@ mod map_handle_lifecycle_tests {
     fn test_reload_after_failed_start_reports_not_loaded_not_a_syscall_error() {
         let mut m = manager();
         let _ = m.commit_start(handles(), |_h| {
-            Err(io::Error::new(
-                io::ErrorKind::Other,
-                "synthetic push failure",
-            ))
+            Err(io::Error::other("synthetic push failure"))
         });
 
         let err = m
@@ -513,9 +507,7 @@ mod map_handle_lifecycle_tests {
     #[test]
     fn test_drop_after_failed_start_leaves_nothing_published() {
         let mut m = manager();
-        let _ = m.commit_start(handles(), |_h| {
-            Err(io::Error::new(io::ErrorKind::Other, "synthetic"))
-        });
+        let _ = m.commit_start(handles(), |_h| Err(io::Error::other("synthetic")));
         drop(m);
     }
 

@@ -1359,8 +1359,8 @@ mod flush_scope_tests {
             server.validator.neg_cached(qname, 1).is_some(),
             "negative-verdict cache should be seeded"
         );
-        assert!(server.ech_cache.len() > 0, "ECH cache should be seeded");
-        assert!(server.cache.len() > 0, "response cache should be seeded");
+        assert!(!server.ech_cache.is_empty(), "ECH cache should be seeded");
+        assert!(!server.cache.is_empty(), "response cache should be seeded");
         assert!(
             !lock_ip_queue(&server.ip_queue).is_empty(),
             "IP-to-domain hints should be seeded"

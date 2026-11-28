@@ -826,10 +826,10 @@ mod atomic_write_tests {
 
     /// Restore helper that bypasses path resolution for test directories.
     fn restore_from(target: &Path, backup: &Path) -> String {
-        if let Ok(original) = read_nofollow(&backup) {
+        if let Ok(original) = read_nofollow(backup) {
             if !original.trim().is_empty() {
                 atomic_write_nofollow(target, &original).expect("restore write");
-                let _ = fs::remove_file(&backup);
+                let _ = fs::remove_file(backup);
                 return original;
             }
         }
@@ -943,7 +943,7 @@ mod restore_marker_tests {
         crate::dns::server::reset_dns_restore_marker();
         assert!(!crate::dns::server::dns_restore_completed());
 
-        let err = std::io::Error::new(std::io::ErrorKind::Other, "restore failed");
+        let err = std::io::Error::other("restore failed");
         assert!(finish_restore(Err(err)).is_err());
         assert!(
             !crate::dns::server::dns_restore_completed(),
