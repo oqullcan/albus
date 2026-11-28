@@ -1,5 +1,9 @@
 //! binary entrypoint for daemon lifecycle, cli dispatch, and engine execution.
 
+// Pinned Rust 1.88 clippy rejects positional `format!` arguments under
+// -D warnings; keep the existing call sites instead of rewriting them.
+#![allow(clippy::uninlined_format_args)]
+
 use albus::app::cli::{Cli, Commands, ConfigCommands, RunArgs};
 use albus::app::config::Config;
 use albus::app::monitor;

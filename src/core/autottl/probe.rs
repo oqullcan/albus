@@ -153,8 +153,8 @@ fn is_public_probe_destination(dst_ip: Ipv4Addr) -> bool {
         && !dst_ip.is_link_local()
         && !dst_ip.is_multicast()
         && !dst_ip.is_documentation()
-        && !(o[0] == 198 && o[1] == 18 || o[0] == 198 && o[1] == 19) // benchmarking 198.18/15
-        && !(o[0] >= 240) // reserved 240/4
+        && (o[0] != 198 || (o[1] != 18 && o[1] != 19)) // benchmarking 198.18/15
+        && o[0] < 240 // reserved 240/4
         && !(o[0] == 100 && (o[1] & 0xc0) == 64) // shared 100.64/10
         && !(o[0] == 192 && o[1] == 0 && o[2] == 0) // IETF protocol assignments 192.0.0/24
 }

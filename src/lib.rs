@@ -1,5 +1,9 @@
 //! ebpf sock_ops kernel instrumentation and doh resolver library.
 
+// Pinned Rust 1.88 clippy rejects positional `format!` arguments under
+// -D warnings; keep the existing call sites instead of rewriting 183 messages.
+#![allow(clippy::uninlined_format_args)]
+
 pub mod app;
 pub mod core;
 pub mod dns;
