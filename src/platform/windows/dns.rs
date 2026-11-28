@@ -13,7 +13,7 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::info;
-use windows_sys::Win32::Foundation::LocalFree;
+use windows_sys::Win32::Foundation::{LocalFree, ERROR_ALREADY_EXISTS};
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW, GetSecurityInfo,
     SetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
@@ -23,11 +23,12 @@ use windows_sys::Win32::Security::{
     GetSecurityDescriptorDacl, GetTokenInformation, IsWellKnownSid, TokenUser,
     WinBuiltinAdministratorsSid, WinCreatorOwnerSid, WinLocalSystemSid, ACCESS_ALLOWED_ACE,
     ACE_HEADER, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
-    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY, TOKEN_USER,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+    TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL,
-    WRITE_DAC,
+    CreateDirectoryW, CreateFileW, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -344,12 +345,43 @@ pub(crate) fn path_acl_grants_untrusted(path: &Path, mask: u32, directory: bool)
 /// that children inherit. Fails closed if the directory is a link or cannot
 /// be hardened.
 pub(crate) fn harden_directory(path: &Path) -> Result<()> {
-    fs::create_dir_all(path)?;
     // A non-elevated process uses its own LOCALAPPDATA; there is no privilege
     // boundary to harden there, and stripping the owner's ACE would lock it out.
     if !crate::core::ebpf::is_root() {
-        return Ok(());
+        return fs::create_dir_all(path);
     }
+
+    // Elevated: create with the protected descriptor in one step so the
+    // directory never exists briefly with inherited, user-writable ACEs.
+    let sddl = wide("D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let mut sd_size = 0u32;
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            &mut sd_size,
+        )
+    } == 0
+    {
+        return Err(Error::last_os_error());
+    }
+    let _sd_guard = SdGuard(sd);
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd,
+        bInheritHandle: 0,
+    };
+    let wide_path = wide(path.to_string_lossy().as_ref());
+    let created = unsafe { CreateDirectoryW(wide_path.as_ptr(), &attributes) };
+    if created == 0 {
+        let err = Error::last_os_error();
+        if err.raw_os_error() != Some(ERROR_ALREADY_EXISTS as i32) {
+            return Err(err);
+        }
+    }
+
     let meta = fs::symlink_metadata(path)?;
     if !meta.is_dir() || meta.file_type().is_symlink() {
         return Err(Error::other(format!(
@@ -373,21 +405,6 @@ pub(crate) fn harden_directory(path: &Path) -> Result<()> {
         return Err(Error::last_os_error());
     }
     let dir = HandleGuard(handle);
-    let sddl = wide("D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
-    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-    let mut size = 0u32;
-    if unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl.as_ptr(),
-            SDDL_REVISION_1,
-            &mut sd,
-            &mut size,
-        )
-    } == 0
-    {
-        return Err(Error::last_os_error());
-    }
-    let _guard = SdGuard(sd);
     let dacl = dacl_from_sd(sd)?;
     // Take ownership as well: a pre-existing untrusted owner keeps WRITE_DAC
     // even after the DACL is replaced and could re-grant itself write access.
@@ -844,6 +861,21 @@ pub(crate) fn resolver_is_albus_exclusive(content: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn harden_directory_creates_a_protected_directory() {
+        let dir = std::env::temp_dir().join(format!("albus_harden_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        harden_directory(&dir).expect("harden temp directory");
+        assert!(dir.is_dir(), "protected directory must exist");
+        if crate::core::ebpf::is_root() {
+            assert!(
+                !path_acl_grants_untrusted(&dir, UNTRUSTED_WRITE_MASK, true).expect("ACL check"),
+                "elevated directory must not grant untrusted write access"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn exclusivity_predicate_matches_the_repair() {

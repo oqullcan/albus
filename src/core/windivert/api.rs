@@ -236,25 +236,29 @@ pub fn last_error(what: &str) -> std::io::Error {
     ))
 }
 
+/// Non-elevated runtime directory: only the caller's own profile is allowed.
+/// A missing or relative `LOCALAPPDATA` is an error, never a fallback to the
+/// process directory or the drive root.
+fn non_elevated_runtime_dir(
+    base: Option<std::ffi::OsString>,
+) -> Result<PathBuf, Box<dyn std::error::Error + Send + Sync>> {
+    let base = base.ok_or_else(|| std::io::Error::other("LOCALAPPDATA is not set"))?;
+    let base = PathBuf::from(base);
+    if !base.is_absolute() {
+        return Err(std::io::Error::other("LOCALAPPDATA is not an absolute path").into());
+    }
+    Ok(base.join("albus").join("runtime"))
+}
+
 /// Directory holding the extracted DLL and driver (ProgramData when elevated).
-pub fn runtime_dir() -> PathBuf {
+pub fn runtime_dir() -> Result<PathBuf, Box<dyn std::error::Error + Send + Sync>> {
     if crate::core::ebpf::is_root() {
         // Elevated extraction must not follow an environment-supplied base.
-        return crate::platform::windows::dns::trusted_programdata_dir()
-            .unwrap_or_else(|_| PathBuf::from("C:\\ProgramData").join("albus"))
-            .join("runtime");
+        let dir = crate::platform::windows::dns::trusted_programdata_dir()?;
+        Ok(dir.join("runtime"))
+    } else {
+        non_elevated_runtime_dir(std::env::var_os("LOCALAPPDATA"))
     }
-    // Non-elevated callers write only to their own profile. Never fall back to
-    // the process CWD, which could be a shared or attacker-writable directory.
-    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-    base.or_else(|| {
-        std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(Path::to_path_buf))
-    })
-    .unwrap_or_else(|| PathBuf::from("C:\\"))
-    .join("albus")
-    .join("runtime")
 }
 
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
@@ -392,7 +396,8 @@ fn ensure_asset(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 fn ensure_runtime_files() -> std::io::Result<PathBuf> {
-    let dir = runtime_dir();
+    let dir = runtime_dir()
+        .map_err(|e| std::io::Error::other(format!("cannot resolve runtime directory: {e}")))?;
     let parent = dir
         .parent()
         .ok_or_else(|| denied("runtime directory has no parent", &dir))?;
@@ -420,6 +425,29 @@ pub fn api() -> std::io::Result<&'static Api> {
     }
     let loaded = Api::load()?;
     Ok(API.get_or_init(|| loaded))
+}
+
+#[cfg(test)]
+mod runtime_dir_tests {
+    use super::non_elevated_runtime_dir;
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    #[test]
+    fn non_elevated_runtime_dir_refuses_missing_and_relative_bases() {
+        assert!(non_elevated_runtime_dir(None).is_err());
+        assert!(non_elevated_runtime_dir(Some(OsString::from("relative"))).is_err());
+    }
+
+    #[test]
+    fn non_elevated_runtime_dir_stays_under_the_absolute_localappdata_base() {
+        let base = OsString::from("C:\\Users\\tester\\AppData\\Local");
+        let dir = non_elevated_runtime_dir(Some(base)).expect("absolute base");
+        assert_eq!(
+            dir,
+            PathBuf::from("C:\\Users\\tester\\AppData\\Local\\albus\\runtime")
+        );
+    }
 }
 
 #[cfg(test)]
