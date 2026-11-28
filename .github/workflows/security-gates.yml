@@ -46,7 +46,7 @@ jobs:
             done < <(sed -E -n 's/^[[:space:]]*(-[[:space:]])?uses:[[:space:]]*([^[:space:]#]+).*/\2/p' "$wf")
           done
           if [ "$status" -ne 0 ]; then
-            echo "ERROR: pin every third-party action to a reviewed 40-char commit SHA (see TODO comments)."
+            echo "ERROR: every remote action ref must be a reviewed 40-char commit SHA."
           fi
           exit "$status"
       - name: Install Rust 1.88.0
