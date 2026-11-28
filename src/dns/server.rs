@@ -24,7 +24,7 @@ pub(crate) const HEAL_RATE_WINDOW: Duration = Duration::from_secs(300);
 /// Upper bound on how long `stop()` waits for the canary task to finish.
 const CANARY_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// One shared budget for UDP queries and TCP client connections.
+/// UDP query budget; TCP connections use their own smaller semaphore.
 pub(crate) const MAX_CONCURRENT_DNS_TASKS: usize = 512;
 /// TCP clients get a small separate budget so a local connection flood cannot
 /// shed UDP queries through the shared resolver budget.
@@ -229,7 +229,7 @@ pub(crate) fn is_transient_recv_error(e: &std::io::Error) -> bool {
 }
 
 /// `accept` failures that only mean "try again": descriptor exhaustion on
-/// Linux (EMFILE/ENFILE), an aborted connection (ECONNABORTED/WSAECONNRESET)
+/// Linux (EMFILE/ENFILE), an aborted connection (ECONNABORTED/WSAECONNABORTED)
 /// or a signal interrupt (EINTR).
 fn transient_accept_error(e: &std::io::Error) -> bool {
     matches!(e.raw_os_error(), Some(24 | 23 | 103 | 4 | 10053))
@@ -250,9 +250,7 @@ struct QueryState {
     ip_queue: Arc<std::sync::Mutex<IpQueue>>,
     block_ipv6: bool,
     dnssec: bool,
-    /// UDP query budget (512), kept in the state only so the test can prove
-    /// TCP saturation does not consume it; the UDP loop owns its own Arc.
-    #[cfg(test)]
+    /// UDP query budget (512); the UDP loop acquires from this exact Arc.
     semaphore: Arc<Semaphore>,
     /// Separate, smaller budget held for the lifetime of each TCP client.
     tcp_semaphore: Arc<Semaphore>,
@@ -506,8 +504,8 @@ async fn write_tcp_response<W: AsyncWrite + Unpin>(
 }
 
 async fn serve_tcp_connection(stream: TcpStream, state: Arc<QueryState>) {
-    // Hold the shared slot for the whole connection so idle clients cannot
-    // bypass the concurrency budget that UDP queries also respect.
+    // Hold a TCP-only slot for the whole connection so idle clients cannot
+    // bypass the TCP connection limit.
     let _permit = match state.tcp_semaphore.clone().try_acquire_owned() {
         Ok(permit) => permit,
         Err(_) => return,
@@ -728,17 +726,15 @@ impl DnsServer {
         let socket = Arc::new(socket);
         let resolver = self.resolver.with_ech_upgraded(&self.ech_cache).await;
         resolver.spawn_pq_probe();
-        let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_DNS_TASKS));
         let tcp_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_TCP_CLIENTS));
         let state = Arc::new(QueryState {
+            semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_DNS_TASKS)),
             resolver: resolver.clone(),
             cache: self.cache.clone(),
             validator: self.validator.clone(),
             ip_queue: self.ip_queue.clone(),
             block_ipv6: self.block_ipv6,
             dnssec: self.dnssec,
-            #[cfg(test)]
-            semaphore: semaphore.clone(),
             tcp_semaphore,
         });
         let mut shutdown_rx = self.shutdown_tx.subscribe();
@@ -893,7 +889,8 @@ impl DnsServer {
                         match recv_res {
                             Ok((len, peer_addr)) => {
 
-                                let permit = match Arc::clone(&semaphore).try_acquire_owned() {
+                                let udp_state = state.clone();
+                                let permit = match Arc::clone(&udp_state.semaphore).try_acquire_owned() {
                                     Ok(p) => p,
                                     Err(_) => {
                                         shed_total = shed_total.wrapping_add(1);
@@ -915,7 +912,6 @@ impl DnsServer {
 
                                 let query_data = buf[..len].to_vec();
                                 let socket_clone = socket.clone();
-                                let udp_state = state.clone();
 
                                 tokio::spawn(async move {
                                     let _permit = permit;
@@ -1913,17 +1909,39 @@ mod tcp_tests {
     #[tokio::test]
     async fn saturated_tcp_pool_does_not_consume_udp_budget() {
         let state = query_state_with_tcp_permits(1);
-        let _tcp_permit = state
-            .tcp_semaphore
-            .clone()
-            .try_acquire_owned()
-            .expect("hold the only TCP permit");
+        let query = build_canary_query().expect("canary query");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = Arc::clone(&state);
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.expect("accept");
+                let client_state = Arc::clone(&server);
+                tokio::spawn(async move {
+                    serve_tcp_connection(stream, client_state).await;
+                });
+            }
+        });
+
+        // A real connection holds the only TCP permit for its whole lifetime.
+        let mut tcp = TcpStream::connect(addr).await.expect("tcp connect");
+        tcp.write_all(&(query.len() as u16).to_be_bytes())
+            .await
+            .expect("tcp prefix");
+        tcp.write_all(&query).await.expect("tcp query");
+        let mut reply = [0u8; 2];
+        tcp.read_exact(&mut reply).await.expect("tcp reply");
+        assert!(
+            state.tcp_semaphore.clone().try_acquire_owned().is_err(),
+            "TCP pool must be exhausted"
+        );
+
+        // The production UDP semaphore is a different Arc and stays usable.
         let udp_permit = state
             .semaphore
             .clone()
             .try_acquire_owned()
-            .expect("UDP must keep its own budget");
-        let query = build_canary_query().expect("canary query");
+            .expect("UDP budget untouched by TCP clients");
         let response = resolve_query(&state, query.clone()).await;
         assert_eq!(
             response,

@@ -620,9 +620,7 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
-# Hardening below was added without runtime verification on the build host.
-# Each directive must be checked on a real systemd machine (service start,
-# BPF attach, raw socket, DNS rewrite); revert any directive that breaks it.
+# Hardening directives below are enabled but unverified on the build host.
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true

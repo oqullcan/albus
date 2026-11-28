@@ -4,9 +4,10 @@
 
 - README now describes the kill-switch crash tradeoff instead of claiming a
   fail-closed guarantee.
-- DNS resolver also listens on TCP/53 with RFC 1035 length prefixes, an idle
-  timeout and the shared concurrency limit; oversized UDP replies are truncated
-  with the TC bit using the client's advertised EDNS size.
+- DNS resolver also listens on TCP/53 with RFC 1035 length prefixes and an idle
+  timeout. UDP queries keep the 512-slot budget; TCP connections use a separate
+  64-slot budget. Oversized UDP replies are truncated with the TC bit using the
+  client's advertised EDNS size.
 - Added an unsigned Windows release workflow with SHA256SUMS and pinned action
   refs, plus a Windows build/test gate.
 - Pinned WinDivert 2.2.2 x64 hashes in `vendor/windivert/SHA256SUMS` and added a
@@ -14,7 +15,7 @@
 - Pinned Rust 1.88.0 and `rust-version`, added `cargo deny check`, a manual
   real-kernel eBPF smoke job and dependency-free DNS/ELF mutation tests.
 - Production panic sites were audited: every `unwrap` call was converted to a
-  documented `expect` (about 18 remain in Linux production code and still abort
+  documented `expect` (about 16 remain in Linux production code and still abort
   the daemon if the invariant is violated). Poisoned WinDivert config locks now
   recover instead of panicking; DNS modules have no production panics.
 - Windows: state directories are now created with the protected DACL in one
@@ -27,8 +28,8 @@
   pure-function unit tests; runtime verification on a real host is pending.
 - TCP DNS clients use a separate 64-connection budget so a local connection
   flood cannot shed UDP queries; transient `accept` errors are retried.
-- The manual real-kernel eBPF job no longer stops on a transient `bpftool`
-  grep failure and always logs and cleans up the daemon.
+- The manual real-kernel eBPF job no longer aborts before logging and cleanup;
+  it fails closed after printing the daemon log and stopping the process.
 - `cargo-deny` now warns on duplicate crate versions instead of relying on
   version-pinned skip entries.
 
