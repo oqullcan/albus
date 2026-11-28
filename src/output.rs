@@ -178,7 +178,7 @@ pub fn spinner<T, E>(message: &str, operation: impl FnOnce() -> Result<T, E>) ->
 
 /// Run an infallible operation with an animated spinner.
 pub fn spinner_ok<T>(message: &str, operation: impl FnOnce() -> T) -> T {
-    spinner(message, || Ok::<T, ()>(operation())).unwrap()
+    spinner(message, || Ok::<T, ()>(operation())).expect("spinner_ok closure is infallible")
 }
 
 #[cfg(test)]

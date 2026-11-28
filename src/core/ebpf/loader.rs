@@ -807,8 +807,10 @@ pub fn parse_elf_sockops(
         .checked_sub(0)
         .ok_or_else(|| Error::new(ErrorKind::InvalidData, "shstrtab hdr overflow"))?;
     let hdr = region(shstrtab_hdr_offset, 40)?;
-    let shstrtab_offset = u64::from_le_bytes(hdr[24..32].try_into().unwrap()) as usize;
-    let shstrtab_size = u64::from_le_bytes(hdr[32..40].try_into().unwrap()) as usize;
+    let shstrtab_offset =
+        u64::from_le_bytes(hdr[24..32].try_into().expect("40-byte section header")) as usize;
+    let shstrtab_size =
+        u64::from_le_bytes(hdr[32..40].try_into().expect("40-byte section header")) as usize;
     let shstrtab = region(shstrtab_offset, shstrtab_size)?;
 
     let get_sh_name = |name_offset: usize| -> String {
@@ -828,29 +830,35 @@ pub fn parse_elf_sockops(
 
     for i in 0..e_shnum {
         let sh_offset = e_shoff + (i * e_shentsize);
-        let sh_name_off =
-            u32::from_le_bytes(elf_bytes[sh_offset..sh_offset + 4].try_into().unwrap()) as usize;
-        let sh_type =
-            u32::from_le_bytes(elf_bytes[sh_offset + 4..sh_offset + 8].try_into().unwrap());
+        let sh_name_off = u32::from_le_bytes(
+            elf_bytes[sh_offset..sh_offset + 4]
+                .try_into()
+                .expect("section header table bounds checked"),
+        ) as usize;
+        let sh_type = u32::from_le_bytes(
+            elf_bytes[sh_offset + 4..sh_offset + 8]
+                .try_into()
+                .expect("section header table bounds checked"),
+        );
         let sh_offset_val = u64::from_le_bytes(
             elf_bytes[sh_offset + 24..sh_offset + 32]
                 .try_into()
-                .unwrap(),
+                .expect("section header table bounds checked"),
         ) as usize;
         let sh_size = u64::from_le_bytes(
             elf_bytes[sh_offset + 32..sh_offset + 40]
                 .try_into()
-                .unwrap(),
+                .expect("section header table bounds checked"),
         ) as usize;
         let sh_link = u32::from_le_bytes(
             elf_bytes[sh_offset + 40..sh_offset + 44]
                 .try_into()
-                .unwrap(),
+                .expect("section header table bounds checked"),
         ) as usize;
         let sh_entsize_val = u64::from_le_bytes(
             elf_bytes[sh_offset + 56..sh_offset + 64]
                 .try_into()
-                .unwrap(),
+                .expect("section header table bounds checked"),
         ) as usize;
 
         let name = get_sh_name(sh_name_off);
@@ -936,8 +944,10 @@ pub fn parse_elf_sockops(
                 )
                 .ok_or_else(|| Error::new(ErrorKind::InvalidData, "strtab hdr overflow"))?;
             let hdr = region(str_hdr, 40)?;
-            let s_off = u64::from_le_bytes(hdr[24..32].try_into().unwrap()) as usize;
-            let s_size = u64::from_le_bytes(hdr[32..40].try_into().unwrap()) as usize;
+            let s_off = u64::from_le_bytes(hdr[24..32].try_into().expect("40-byte section header"))
+                as usize;
+            let s_size = u64::from_le_bytes(hdr[32..40].try_into().expect("40-byte section header"))
+                as usize;
             region(s_off, s_size)?
         } else if let Some((str_off, str_size)) = strtab_section {
             region(str_off, str_size)?
@@ -965,7 +975,8 @@ pub fn parse_elf_sockops(
             let Some(st) = elf_bytes.get(s_off..s_off + 4) else {
                 break;
             };
-            let st_name = u32::from_le_bytes(st.try_into().unwrap()) as usize;
+            let st_name =
+                u32::from_le_bytes(st.try_into().expect("4-byte symbol name index")) as usize;
             symbols.push(get_sym_name(st_name));
         }
 
@@ -985,8 +996,11 @@ pub fn parse_elf_sockops(
             let Some(entry) = elf_bytes.get(r_off..r_off + 16) else {
                 break;
             };
-            let r_offset = u64::from_le_bytes(entry[0..8].try_into().unwrap()) as usize;
-            let r_info = u64::from_le_bytes(entry[8..16].try_into().unwrap());
+            let r_offset =
+                u64::from_le_bytes(entry[0..8].try_into().expect("16-byte relocation entry"))
+                    as usize;
+            let r_info =
+                u64::from_le_bytes(entry[8..16].try_into().expect("16-byte relocation entry"));
             let sym_idx = (r_info >> 32) as usize;
 
             let insn_idx = r_offset / 8;
@@ -1163,8 +1177,10 @@ impl PerfReader {
             let mut hdr_bytes = [0u8; 8];
             read_ring_bytes(record_offset, &mut hdr_bytes);
 
-            let event_type = u32::from_ne_bytes(hdr_bytes[0..4].try_into().unwrap());
-            let size = u16::from_ne_bytes(hdr_bytes[6..8].try_into().unwrap()) as usize;
+            let event_type =
+                u32::from_ne_bytes(hdr_bytes[0..4].try_into().expect("8-byte perf header"));
+            let size = u16::from_ne_bytes(hdr_bytes[6..8].try_into().expect("8-byte perf header"))
+                as usize;
 
             if size == 0 || tail + (size as u64) > head {
                 break;

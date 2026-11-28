@@ -244,7 +244,7 @@ impl PacketManager {
             },
             None => ReaderState::default(),
         };
-        let mut engine_poll = self.engine.take().unwrap();
+        let mut engine_poll = self.engine.take().expect("engine stored immediately above");
         let running_clone = running.clone();
 
         let fake_payloads: Vec<Vec<u8>> = if let Some(ref sni) = fake_sni {

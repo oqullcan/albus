@@ -3,13 +3,23 @@
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread::{self, JoinHandle};
 use tracing::{debug, info, warn};
 
 use super::api::{self, Handle, WinDivertAddress};
 
 use super::packet::{build_fake, clamp_mss, is_tls_client_hello, parse_tcp, parse_udp, FakePacket};
+
+/// A poisoned live-config lock must not kill the packet loop: the guarded data
+/// is a plain config snapshot, so the inner value is still safe to use.
+fn live_config_read(live: &RwLock<LiveConfig>) -> RwLockReadGuard<'_, LiveConfig> {
+    live.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn live_config_write(live: &RwLock<LiveConfig>) -> RwLockWriteGuard<'_, LiveConfig> {
+    live.write().unwrap_or_else(|e| e.into_inner())
+}
 use crate::core::autottl::AutoTtlEstimator;
 use crate::core::firewall::{
     kill_switch_active, network_lockdown_active, quic_blocked, stun_blocked,
@@ -302,7 +312,7 @@ impl PacketManager {
                         payloads,
                         excluded,
                     ) = {
-                        let g = live.read().expect("live config lock poisoned");
+                        let g = live_config_read(&live);
                         (
                             g.mss,
                             g.min_mss,
@@ -314,11 +324,7 @@ impl PacketManager {
                             g.exclude_ips.clone(),
                         )
                     };
-                    let ports = live
-                        .read()
-                        .expect("live config lock poisoned")
-                        .ports
-                        .clone();
+                    let ports = live_config_read(&live).ports.clone();
 
                     // Loopback is exempt so the local DoH listener can reach 127.0.0.1:53.
                     let mut drop = false;
@@ -489,7 +495,7 @@ impl PacketManager {
             return Err("WinDivert engine not started yet — start before reload".into());
         };
         {
-            let mut g = live.write().expect("live config lock poisoned");
+            let mut g = live_config_write(live);
             g.mss = new_cfg.mss;
             g.min_mss = new_cfg.min_mss;
             g.restore_mss = new_cfg.restore_mss;
@@ -536,6 +542,21 @@ impl Drop for PacketManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poisoned_live_config_lock_is_recovered_without_panicking() {
+        let live = RwLock::new(PacketManager::build_live(&cfg()));
+        let poison = std::panic::catch_unwind(|| {
+            let _guard = live.write().expect("poisoning test");
+            panic!("poison the config lock");
+        });
+        assert!(poison.is_err());
+        assert!(live.is_poisoned());
+
+        assert_eq!(live_config_read(&live).mss, 88);
+        live_config_write(&live).mss = 500;
+        assert_eq!(live_config_read(&live).mss, 500);
+    }
 
     fn cfg() -> PacketManagerConfig {
         PacketManagerConfig {
