@@ -242,8 +242,66 @@ async fn run_engine(args: RunArgs) -> Result<(), Box<dyn std::error::Error + Sen
 
     let cfg = prepare_config(&args)?;
 
+    let platform = format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH);
+    #[cfg(unix)]
+    let engine_label = "eBPF sock_ops";
+    #[cfg(windows)]
+    let engine_label = "WinDivert";
+    print_run_summary(&cfg, &platform, engine_label);
+
     let mut engine = Engine::new(cfg)?;
     engine.run().await
+}
+
+fn bool_word(on: bool) -> &'static str {
+    if on {
+        "on"
+    } else {
+        "off"
+    }
+}
+
+fn summary_rows(cfg: &Config, platform: &str, engine: &str) -> Vec<(String, String)> {
+    let upstream = if cfg.doh_upstream.is_empty() {
+        "built-in"
+    } else {
+        &cfg.doh_upstream
+    };
+    let dpi = engine.rsplit(' ').next().unwrap_or(engine).to_lowercase();
+    let ports = cfg
+        .ports
+        .iter()
+        .map(u16::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    vec![
+        ("platform".into(), platform.into()),
+        ("engine".into(), engine.into()),
+        (
+            "dns".into(),
+            format!(
+                "127.0.0.1:53 → {upstream} · dnssec {}",
+                bool_word(cfg.dnssec)
+            ),
+        ),
+        ("dpi".into(), format!("{dpi} · ports {ports}")),
+        (
+            "guard".into(),
+            format!(
+                "kill-switch {} · quic {} · stun {}",
+                bool_word(cfg.kill_switch),
+                bool_word(cfg.block_quic),
+                bool_word(cfg.block_stun)
+            ),
+        ),
+    ]
+}
+
+fn print_run_summary(cfg: &Config, platform: &str, engine: &str) {
+    for (label, value) in summary_rows(cfg, platform, engine) {
+        albus::output::kv(&label, &value);
+    }
+    albus::output::info("Ctrl+C stop · --verbose raw logs");
 }
 
 #[cfg(test)]
@@ -263,6 +321,29 @@ mod tests {
             Some(Commands::Run(args)) => args,
             other => panic!("expected run subcommand, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn summary_rows_show_every_needed_field() {
+        let cfg = Config {
+            ports: vec![443],
+            doh_upstream: "quad9".into(),
+            dnssec: true,
+            kill_switch: true,
+            block_quic: true,
+            block_stun: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            summary_rows(&cfg, "linux/x86_64", "eBPF sock_ops"),
+            vec![
+                ("platform".into(), "linux/x86_64".into()),
+                ("engine".into(), "eBPF sock_ops".into()),
+                ("dns".into(), "127.0.0.1:53 → quad9 · dnssec on".into()),
+                ("dpi".into(), "sock_ops · ports 443".into()),
+                ("guard".into(), "kill-switch on · quic on · stun on".into()),
+            ]
+        );
     }
 
     #[test]
