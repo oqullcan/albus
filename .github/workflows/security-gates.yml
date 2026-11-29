@@ -129,8 +129,9 @@ jobs:
       - name: Hermetic ignored test that needs no live network
         shell: bash
         run: |
-          sudo --preserve-env=RUSTUP_HOME,CARGO_HOME \
-            "$CARGO_HOME/bin/cargo" +1.88.0 test --lib --locked -- --ignored test_doh_client_ignores_ambient_proxy_env
+          # This ignored test is hermetic and needs no root; running it as root
+          # would leave target/ owned by root and break the next build step.
+          cargo +1.88.0 test --lib --locked -- --ignored test_doh_client_ignores_ambient_proxy_env
 
       - name: Load and attach sock_ops on the real kernel
         shell: bash
