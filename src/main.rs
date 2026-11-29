@@ -13,8 +13,6 @@ use albus::core::engine::Engine;
 use albus::core::firewall;
 use albus::dns;
 use clap::Parser;
-use tracing::Level;
-use tracing_subscriber::FmtSubscriber;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -240,19 +238,7 @@ async fn run_engine(args: RunArgs) -> Result<(), Box<dyn std::error::Error + Sen
     ) {
         return Err("albus service is running and owns the DNS listener; run 'albus service stop' before 'albus run'".into());
     }
-    let level = if args.verbose.unwrap_or(false) {
-        Level::DEBUG
-    } else {
-        Level::INFO
-    };
-
-    let subscriber = FmtSubscriber::builder()
-        .with_max_level(level)
-        .with_target(false)
-        .with_thread_ids(false)
-        .finish();
-
-    let _ = tracing::subscriber::set_global_default(subscriber);
+    albus::output::init_tracing(args.verbose.unwrap_or(false));
 
     let cfg = prepare_config(&args)?;
 

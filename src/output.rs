@@ -1,10 +1,16 @@
 //! Small terminal output helpers: colors, aligned rows and a spinner.
 
+use std::fmt::{self as std_fmt, Debug};
 use std::io::{IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tracing::field::{Field, Visit};
+use tracing::{Event, Level, Subscriber};
+use tracing_subscriber::fmt::format::Writer;
+use tracing_subscriber::fmt::{FmtContext, FormatEvent};
+use tracing_subscriber::registry::LookupSpan;
 
 const RESET: &str = "\x1b[0m";
 const BOLD: &str = "\x1b[1m";
@@ -77,6 +83,118 @@ fn is_unsafe_char(c: char) -> bool {
 /// the constants above and are added around the sanitized text, not through it.
 fn sanitize(text: &str) -> String {
     text.chars().filter(|&c| !is_unsafe_char(c)).collect()
+}
+
+/// UTC wall clock in HH:MM:SS form, without a date crate.
+pub fn clock_now() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        % 86_400;
+    format!(
+        "{:02}:{:02}:{:02}",
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60
+    )
+}
+
+/// Semantic verb for an event. Structured `event` fields win over the level.
+pub fn verb_for_event(event: Option<&str>, level: Level) -> &'static str {
+    match event {
+        Some("inject") => "inject",
+        Some("cache") => "cache",
+        Some("dns") => "dns",
+        Some("init") => "init",
+        Some("guard") => "guard",
+        _ => match level {
+            Level::ERROR => "err",
+            Level::WARN => "warn",
+            Level::INFO => "info",
+            Level::DEBUG => "debug",
+            Level::TRACE => "trace",
+        },
+    }
+}
+
+/// One quiet event line. The verb is padded before colouring so ANSI codes
+/// cannot break column alignment; the message is always sanitized.
+pub fn quiet_event_line(clock: &str, verb: &str, message: &str) -> String {
+    let code = match verb {
+        "inject" | "dns" => CYAN,
+        "init" | "cache" => GREEN,
+        "warn" => YELLOW,
+        "err" => RED,
+        _ => DIM,
+    };
+    format!(
+        "{}  {} {}",
+        clock,
+        paint(code, &format!("{verb:<7}")),
+        sanitize(message)
+    )
+}
+
+#[derive(Default)]
+struct QuietFields {
+    message: Option<String>,
+    event: Option<String>,
+}
+
+impl Visit for QuietFields {
+    fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
+        match field.name() {
+            "message" => self.message = Some(format!("{value:?}")),
+            "event" => self.event = Some(format!("{value:?}")),
+            _ => {}
+        }
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        match field.name() {
+            "message" => self.message = Some(value.to_string()),
+            "event" => self.event = Some(value.to_string()),
+            _ => {}
+        }
+    }
+}
+
+/// tracing formatter that emits compact, level-free lines.
+pub struct QuietFormat;
+
+impl<S, N> FormatEvent<S, N> for QuietFormat
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+    N: for<'a> tracing_subscriber::fmt::FormatFields<'a> + 'static,
+{
+    fn format_event(
+        &self,
+        _ctx: &FmtContext<'_, S, N>,
+        mut writer: Writer<'_>,
+        event: &Event<'_>,
+    ) -> std_fmt::Result {
+        let mut fields = QuietFields::default();
+        event.record(&mut fields);
+        let verb = verb_for_event(fields.event.as_deref(), *event.metadata().level());
+        let message = fields.message.unwrap_or_default();
+        writeln!(writer, "{}", quiet_event_line(&clock_now(), verb, &message))
+    }
+}
+
+/// Installs the process-wide tracing subscriber: quiet by default, raw when
+/// `--verbose` is requested. A second installation is ignored.
+pub fn init_tracing(verbose: bool) {
+    let level = if verbose { Level::DEBUG } else { Level::INFO };
+    let builder = tracing_subscriber::fmt()
+        .with_max_level(level)
+        .with_target(false)
+        .with_thread_ids(false);
+    if verbose {
+        let _ = tracing::subscriber::set_global_default(builder.finish());
+    } else {
+        let _ = tracing::subscriber::set_global_default(builder.event_format(QuietFormat).finish());
+    }
 }
 
 /// Print a success line.
@@ -184,6 +302,36 @@ pub fn spinner_ok<T>(message: &str, operation: impl FnOnce() -> T) -> T {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quiet_event_line_aligns_verbs_without_level_or_target() {
+        assert_eq!(
+            quiet_event_line("12:04:31", "inject", "example.com:443 ttl=7"),
+            "12:04:31  inject  example.com:443 ttl=7"
+        );
+        assert_eq!(
+            quiet_event_line("12:04:32", "warn", "upstream retry"),
+            "12:04:32  warn    upstream retry"
+        );
+    }
+
+    #[test]
+    fn quiet_event_line_sanitizes_text_and_is_plain_when_not_a_tty() {
+        let line = quiet_event_line("12:04:31", "info", "a\u{202E}b\u{001B}[31m");
+        assert!(!line.contains('\u{202E}'));
+        assert!(!line.contains('\u{001B}'));
+        assert_eq!(line, "12:04:31  info    ab[31m");
+    }
+
+    #[test]
+    fn verb_mapping_prefers_structured_event_over_level() {
+        use tracing::Level;
+        assert_eq!(verb_for_event(Some("inject"), Level::INFO), "inject");
+        assert_eq!(verb_for_event(Some("cache"), Level::INFO), "cache");
+        assert_eq!(verb_for_event(None, Level::WARN), "warn");
+        assert_eq!(verb_for_event(None, Level::ERROR), "err");
+        assert_eq!(verb_for_event(None, Level::INFO), "info");
+    }
 
     #[test]
     fn sanitize_removes_control_bidi_and_zero_width_chars() {
