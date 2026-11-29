@@ -8,6 +8,7 @@ name: security-gates
 #   Pinned SHAs were resolved from the upstream repositories on 2026-11-28.
 #   Owner: re-review and rotate these SHAs from the allowlist on every update.
 on:
+  workflow_dispatch:
   push:
     branches: [master, dev]
   pull_request:
@@ -102,10 +103,9 @@ jobs:
       - name: licenses, advisories and duplicate versions
         uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
 
-  # Real-kernel smoke test. Not a merge gate: it needs a privileged runner and
-  # a suitable host kernel. Trigger with workflow_dispatch and inspect output.
+  # Real-kernel smoke test. Runs on dev pushes and master PRs. Hosted kernel
+  # support is not guaranteed yet, so continue-on-error is temporary.
   kernel-ebpf:
-    if: github.event_name == 'workflow_dispatch'
     continue-on-error: true
     runs-on: ubuntu-latest
     steps:
@@ -117,7 +117,20 @@ jobs:
           toolchain: 1.88.0
 
       - name: Install kernel and eBPF tools
-        run: sudo apt-get update && sudo apt-get install -y clang llvm linux-headers-generic linux-libc-dev bpftool
+        run: sudo apt-get update && sudo apt-get install -y clang llvm linux-headers-generic linux-libc-dev bpftool linux-tools-common linux-tools-generic
+
+      - name: Kernel and bpftool inventory
+        shell: bash
+        run: |
+          uname -r
+          sudo bpftool prog show || true
+          sudo bpftool cgroup tree || true
+
+      - name: Hermetic ignored test that needs no live network
+        shell: bash
+        run: |
+          sudo --preserve-env=PATH,RUSTUP_HOME,CARGO_HOME \
+            cargo +1.88.0 test --lib --locked -- --ignored test_doh_client_ignores_ambient_proxy_env
 
       - name: Load and attach sock_ops on the real kernel
         shell: bash
@@ -136,4 +149,5 @@ jobs:
             exit 0
           fi
           cat /tmp/albus-kernel.log
+          dmesg | tail -50 || true
           exit 1
