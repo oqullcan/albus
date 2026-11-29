@@ -112,3 +112,11 @@ tore down the firewall rules. `albus cleanup` afterwards reported
   **not tested**; WSL only showed the absence of SIGSYS.
 - Windows service, WinDivert driver and `harden_directory` ACLs are outside
   this environment; see the Windows section of the main README.
+
+## CI coverage
+
+The `kernel-ebpf` job now runs on `dev` pushes and master PRs and is a merge
+gate after its first green hosted-kernel run. The `dpi-sim` job is advisory
+(`continue-on-error: true`); its Stage A/Stage B results and the topology limit
+are recorded in [dpi-simulation.md](dpi-simulation.md). Neither replaces a
+real-middlebox test.

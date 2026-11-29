@@ -58,6 +58,9 @@ albus monitor              # follows C:\ProgramData\albus\service.log
 image path is pinned to Program Files.
 
 WSL2 setup notes and the limits verified there are in [docs/wsl.md](docs/wsl.md).
+Real-kernel CI coverage is described in [docs/dpi-simulation.md](docs/dpi-simulation.md);
+per-directive systemd checks are in
+[docs/systemd-hardening-verification.md](docs/systemd-hardening-verification.md).
 
 ## Commands
 

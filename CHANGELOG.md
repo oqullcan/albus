@@ -45,8 +45,20 @@
   Administrators with full control, and `cleanup` completed. Starting required
   moving a legacy unmarked DNS snapshot aside; the provenance rule was kept.
 - Windows host `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`
-  and `cargo test --lib` passed; real-kernel eBPF job and end-to-end DPI were
-  not triggered.
+  and `cargo test --lib` passed.
+- The `kernel-ebpf` CI job now actually runs on `dev` pushes and master PRs.
+  First real green run attached `albus_sockops` on Azure kernel
+  `7.0.0-1020-azure`; `continue-on-error` was removed after that run.
+- `service install` captures `was_active` before `enable --now` via a tested
+  `needs_restart` decision, avoiding a redundant restart on fresh installs.
+- Windows firewall tests prove that `Import-Module NetSecurity` works and that
+  a `-ErrorAction Stop` failure is not swallowed by the trailing `exit 0`.
+- Added `scripts/verify-systemd-hardening.sh` for per-directive verification on
+  a real host. The script was written but **not executed** here.
+- Added a netns DPI simulator in the advisory `dpi-sim` CI job. Stage A (RST
+  without albus) passed; Stage B failed because the adjacent middlebox cannot
+  emulate the production TTL trick. Details in `docs/dpi-simulation.md`.
+- End-to-end DPI evasion against a real middlebox: **not tested**.
 
 ## [2.3.0]
 
