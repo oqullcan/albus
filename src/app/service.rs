@@ -343,6 +343,12 @@ fn install_binary(
     verify_copy_transferred(src, dst, src_len)
 }
 
+/// A fresh `enable --now` already starts the new image; only a unit that was
+/// active before the swap needs an explicit restart.
+fn needs_restart(was_active: bool) -> bool {
+    was_active
+}
+
 /// Rejects a zero-byte or truncated copy, including a self-copy.
 fn verify_copy_transferred(
     src: &Path,
@@ -751,15 +757,18 @@ fn install_service(args: &RunArgs) -> Result<(), Box<dyn std::error::Error + Sen
     if !reload.success() {
         return Err("systemctl daemon-reload failed — aborting".into());
     }
+    let was_active = systemctl()
+        .args(["is-active", "albus.service"])
+        .output()
+        .map(|out| out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "active")
+        .unwrap_or(false);
     let enable = systemctl()
         .args(["enable", "--now", "albus.service"])
         .status()?;
     if !enable.success() {
         return Err("systemctl enable --now albus.service failed".into());
     }
-    // `enable --now` leaves an already active unit running on its old image.
-    let active = systemctl().args(["is-active", "albus.service"]).output()?;
-    if active.status.success() && String::from_utf8_lossy(&active.stdout).trim() == "active" {
+    if needs_restart(was_active) {
         let restart = systemctl().args(["restart", "albus.service"]).status()?;
         if !restart.success() {
             return Err("systemctl restart albus.service failed after reinstall".into());
@@ -976,6 +985,15 @@ fn stop_service() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn needs_restart_only_for_an_already_active_unit() {
+        assert!(
+            !needs_restart(false),
+            "fresh install must not restart twice"
+        );
+        assert!(needs_restart(true), "existing unit needs the new image");
+    }
 
     #[cfg(unix)]
     #[test]
