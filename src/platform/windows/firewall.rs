@@ -82,7 +82,10 @@ pub fn unblock_quic() -> FwCount {
 /// Blocks WebRTC STUN to prevent browser IP leaks.
 pub fn block_stun() -> FwResult {
     STUN.store(true, Ordering::Release);
-    info!("WebRTC STUN (UDP 3478, 5349) drop policy installed");
+    info!(
+        event = "guard",
+        "WebRTC STUN (UDP 3478, 5349) drop policy installed"
+    );
     Ok(())
 }
 
@@ -98,7 +101,10 @@ pub fn unblock_stun() -> FwCount {
 /// Enables the fail-closed plaintext DNS kill switch.
 pub fn enable_kill_switch() -> FwResult {
     KILL.store(true, Ordering::Release);
-    info!("DNS Kill-Switch ACTIVE — non-loopback plaintext DNS will be dropped");
+    info!(
+        event = "guard",
+        "DNS Kill-Switch ACTIVE — non-loopback plaintext DNS will be dropped"
+    );
     Ok(())
 }
 

@@ -293,6 +293,7 @@ impl BpfEngine {
         }
 
         info!(
+            event = "init",
             cgroup = %cgroup_path,
             readers = perf_readers.len(),
             cpus = num_cpus,

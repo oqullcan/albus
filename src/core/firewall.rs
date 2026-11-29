@@ -304,7 +304,10 @@ pub fn block_quic() -> FwResult {
         "albus-quic",
     )?;
 
-    info!("QUIC (UDP 443) blocked — forcing browsers to TCP for DPI bypass");
+    info!(
+        event = "guard",
+        "QUIC (UDP 443) blocked — forcing browsers to TCP for DPI bypass"
+    );
     Ok(())
 }
 
@@ -333,7 +336,10 @@ pub fn block_stun() -> FwResult {
         )?;
     }
 
-    info!("WebRTC STUN (UDP 3478, 5349) blocked — preventing browser IP address leaks");
+    info!(
+        event = "guard",
+        "WebRTC STUN (UDP 3478, 5349) blocked — preventing browser IP address leaks"
+    );
     Ok(())
 }
 
@@ -362,7 +368,10 @@ pub fn enable_kill_switch() -> FwResult {
     ensure_rule(true, &tcp, "albus-kill")?;
     ensure_rule(true, &dot, "albus-kill")?;
 
-    info!("DNS Kill-Switch ACTIVE — all non-loopback plaintext DNS queries blocked");
+    info!(
+        event = "guard",
+        "DNS Kill-Switch ACTIVE — all non-loopback plaintext DNS queries blocked"
+    );
     Ok(())
 }
 

@@ -283,6 +283,7 @@ async fn resolve_query(state: &QueryState, query_data: Vec<u8>) -> Vec<u8> {
         if let Some((domain, ips)) = parse_dns_response(&cached_resp) {
             if !ips.is_empty() {
                 debug!(
+                    event = "cache",
                     domain = %domain,
                     ips = ?ips,
                     source = "cache_0ms",
@@ -718,6 +719,7 @@ impl DnsServer {
         };
 
         info!(
+            event = "dns",
             addr = "127.0.0.1:53",
             upstream = %self.upstream_desc,
             block_ipv6 = self.block_ipv6,

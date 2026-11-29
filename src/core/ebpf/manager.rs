@@ -226,6 +226,7 @@ impl PacketManager {
         self.engine = Some(engine);
 
         info!(
+            event = "init",
             mss = self.cfg.mss,
             min_mss = self.cfg.min_mss,
             fallback_ttl = self.cfg.fake_ttl,
@@ -349,6 +350,7 @@ impl PacketManager {
                         }
 
                         info!(
+                            event = "inject",
                             dst = %dst_desc,
                             seq = conn.seq,
                             ack = conn.ack,

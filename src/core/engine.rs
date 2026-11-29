@@ -264,7 +264,7 @@ impl Engine {
                 return Err(format!("failed to configure /etc/resolv.conf: {}", e).into());
             }
             self.applied_dns = true;
-            info!("encrypted DNS active");
+            info!(event = "dns", "encrypted DNS active");
         }
 
         match self.bpf_manager.start(self.dns_server.clone()) {

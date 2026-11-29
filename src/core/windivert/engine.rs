@@ -450,6 +450,7 @@ impl PacketManager {
                                         }
                                     }
                                     info!(
+                                        event = "inject",
                                         dst = %dst_desc,
                                         seq = t.seq,
                                         ttl,
