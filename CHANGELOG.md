@@ -32,6 +32,21 @@
   it fails closed after printing the daemon log and stopping the process.
 - `cargo-deny` now warns on duplicate crate versions instead of relying on
   version-pinned skip entries.
+- `service install` now stages the new binary with `O_CREAT|O_EXCL`, `fsync`s it
+  and atomically renames it over the installed path, then restarts an already
+  active unit. A hermetic test reproduced `ETXTBSY` (errno 26) before the fix and
+  passes after it; WSL also proved the running process came from
+  `/usr/local/bin/albus` via `/proc/<pid>/exe`.
+- `docs/wsl.md` now documents the static-`resolv.conf` flow that lets DoH run in
+  WSL2; verified there. The symlink security check was not weakened.
+- Windows firewall executor now imports `NetSecurity` and ends scripts with
+  `exit 0`; without it PowerShell `-Command` exited 1 with no output. Verified
+  on the Windows host: service started, `icacls` showed only SYSTEM and
+  Administrators with full control, and `cleanup` completed. Starting required
+  moving a legacy unmarked DNS snapshot aside; the provenance rule was kept.
+- Windows host `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`
+  and `cargo test --lib` passed; real-kernel eBPF job and end-to-end DPI were
+  not triggered.
 
 ## [2.3.0]
 
