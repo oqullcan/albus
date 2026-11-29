@@ -57,6 +57,8 @@ albus monitor              # follows C:\ProgramData\albus\service.log
 `albus service stop`. Installing from `%LOCALAPPDATA%\albus` is refused; the
 image path is pinned to Program Files.
 
+WSL2 setup notes and the limits verified there are in [docs/wsl.md](docs/wsl.md).
+
 ## Commands
 
 | Command | Purpose |
