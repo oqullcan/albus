@@ -229,6 +229,10 @@ pub fn flush_inject_rate(_now: Instant) -> Option<u64> {
         return None;
     }
     let count = INJECT_COUNT.swap(0, Ordering::SeqCst);
+    if count == 0 {
+        INJECT_WINDOW_START.store(0, Ordering::SeqCst);
+        return None;
+    }
     INJECT_WINDOW_START.store(now, Ordering::SeqCst);
     Some(rate_from_counts(count, elapsed))
 }
@@ -343,6 +347,19 @@ mod tests {
     fn inject_rate_counts_only_last_window() {
         assert_eq!(rate_from_counts(128, 1), 128);
         assert_eq!(rate_from_counts(128, 0), 0);
+    }
+
+    #[test]
+    fn flush_inject_rate_stops_after_an_empty_window() {
+        note_inject();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        assert_eq!(flush_inject_rate(std::time::Instant::now()), Some(1));
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        assert_eq!(
+            flush_inject_rate(std::time::Instant::now()),
+            None,
+            "no inject 0/s heartbeat"
+        );
     }
 
     #[test]

@@ -440,13 +440,10 @@ impl PacketManager {
                                     fake = build_fake(packet, payload, ttl, bad_cs);
                                     state.done = true;
 
-                                    let mut _dst_desc = format!("{}:{}", t.dst_ip, t.dst_port);
+                                    // pop_domain still consumes the IP-to-domain hint.
                                     if let (Some(server), Some(rt)) = (&dns_server, &rt) {
                                         if let IpAddr::V4(v4) = t.dst_ip {
-                                            if let Some(domain) = rt.block_on(server.pop_domain(v4))
-                                            {
-                                                _dst_desc = format!("{}:{}", domain, t.dst_port);
-                                            }
+                                            let _ = rt.block_on(server.pop_domain(v4));
                                         }
                                     }
                                     crate::output::note_inject();

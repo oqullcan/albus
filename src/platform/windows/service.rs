@@ -850,7 +850,27 @@ unsafe extern "system" fn service_entry(_argc: u32, _argv: *mut windows_sys::cor
                     if let Some(ctx) = CONTEXT.get() {
                         *lock(&ctx.dns) = engine.dns_handle();
                     }
-                    engine.run().await
+                    let stop_rate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let rate_stop = Arc::clone(&stop_rate);
+                    let rate_task = tokio::spawn(async move {
+                        let mut ticker = tokio::time::interval(Duration::from_secs(1));
+                        ticker.tick().await;
+                        while !rate_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                            ticker.tick().await;
+                            if let Some(count) = crate::output::flush_inject_rate(Instant::now()) {
+                                tracing::info!(
+                                    event = "inject",
+                                    rate = count,
+                                    "{}",
+                                    format!("{count}/s")
+                                );
+                            }
+                        }
+                    });
+                    let result = engine.run().await;
+                    stop_rate.store(true, std::sync::atomic::Ordering::Relaxed);
+                    rate_task.abort();
+                    result
                 }),
                 Err(e) => Err(Box::new(e) as Box<dyn std::error::Error + Send + Sync>),
             };

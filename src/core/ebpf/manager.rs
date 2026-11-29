@@ -339,16 +339,12 @@ impl PacketManager {
                     if let Err(e) = raw_socket.send_fake_opts(&conn, payload, optimal_ttl, fake_bad_checksum) {
                         warn!("Failed to inject fake ClientHello: {}", e);
                     } else {
-                        let mut _dst_desc = format!("{}:{}", conn.dst_ip, conn.dst_port);
-
+                        // pop_domain still consumes the IP-to-domain hint.
                         if let (Some(server), Some(runtime)) = (&dns_server, &rt) {
                             if let IpAddr::V4(v4) = conn.dst_ip {
-                                if let Some(domain) = runtime.block_on(server.pop_domain(v4)) {
-                                    _dst_desc = format!("{}:{}", domain, conn.dst_port);
-                                }
+                                let _ = runtime.block_on(server.pop_domain(v4));
                             }
                         }
-
                         crate::output::note_inject();
                     }
                 });
