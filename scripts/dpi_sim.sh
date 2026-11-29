@@ -89,7 +89,9 @@ fi
 echo "STAGE_A_PASS: connection reset without albus"
 
 echo "=== STAGE B: with albus (expect success) ==="
-ip netns exec "$C" "$BIN" run --ports 443 --doh false >/tmp/albus-dpi-engine.log 2>&1 &
+# sock_ops attaches to the cgroup, which spans all namespaces; launching the
+# engine via `ip netns exec` drops the descriptor needed for BPF_PROG_ATTACH.
+"$BIN" run --ports 443 --doh false >/tmp/albus-dpi-engine.log 2>&1 &
 ENGINE_PID=$!
 sleep 5
 stage_b=$(client_probe); b_rc=$?
