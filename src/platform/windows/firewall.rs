@@ -127,9 +127,12 @@ pub struct PowerShellFirewall;
 
 impl FirewallExecutor for PowerShellFirewall {
     fn run(&self, script: &str) -> Result<String, String> {
+        // Non-interactive -Command does not auto-load NetSecurity on Windows;
+        // without this the cmdlet exits 1 with no stdout or stderr.
+        let script = format!("Import-Module NetSecurity\n{script}\nexit 0");
         let ps = crate::platform::windows::dns::powershell_path()
             .map_err(|e| format!("cannot resolve pinned PowerShell: {e}"))?;
-        let mut cmd = Command::new(ps);
+        let mut cmd = Command::new(&ps);
         cmd.env_clear();
         for var in ["SystemRoot", "TEMP", "TMP", "USERPROFILE", "ComSpec"] {
             if let Some(v) = std::env::var_os(var) {
@@ -142,15 +145,16 @@ impl FirewallExecutor for PowerShellFirewall {
             "-ExecutionPolicy",
             "Bypass",
             "-Command",
-            script,
+            &script,
         ]);
         let out = cmd
             .output()
             .map_err(|e| format!("could not run PowerShell: {}", e))?;
         if !out.status.success() {
             return Err(format!(
-                "PowerShell firewall command failed (exit {:?}): {}",
+                "PowerShell firewall command failed (exit {:?}): stdout={} stderr={}",
                 out.status.code(),
+                String::from_utf8_lossy(&out.stdout).trim(),
                 String::from_utf8_lossy(&out.stderr).trim()
             ));
         }
@@ -264,6 +268,16 @@ mod tests {
             }
             Ok(String::new())
         }
+    }
+
+    #[test]
+    fn powershell_executor_loads_netsecurity_module() {
+        // A harmless read proves the module is available under -Command;
+        // without an explicit import this exits 1 with empty output.
+        let result = PowerShellFirewall.run(
+            "Get-NetFirewallRule -DisplayName '__albus_nonexistent__' -ErrorAction SilentlyContinue",
+        );
+        assert!(result.is_ok(), "NetSecurity cmdlets must work: {result:?}");
     }
 
     #[test]
