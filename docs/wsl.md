@@ -59,18 +59,54 @@ slower, and the permission-related tests behave differently there.
   firewall teardown that removed 12 rules. The rules were not independently
   inspected with `iptables -S`.
 
+## Running with DoH in WSL
+
+The symlink policy in `src/dns/system.rs` is intentional and was not relaxed.
+WSL's generated `/etc/resolv.conf` points outside `/etc` and `/run`, so the
+resolver refuses to follow it. Make it a regular file instead:
+
+1. Keep `[boot] systemd=true` and add to `/etc/wsl.conf`:
+
+   ```ini
+   [network]
+   generateResolvConf=false
+   ```
+
+2. On Windows run `wsl --shutdown`, then reopen WSL and check
+   `systemctl is-system-running`.
+3. Replace the symlink with a real file (use the nameserver currently reported
+   by WSL):
+
+   ```bash
+   sudo rm /etc/resolv.conf
+   printf 'nameserver 10.255.255.254\nsearch hgw.local\n' | sudo tee /etc/resolv.conf
+   ```
+
+4. Start the engine with DoH enabled:
+
+   ```bash
+   sudo ./target/release/albus run --ports 443
+   ```
+
+This was verified in this environment: DNS server started on `127.0.0.1:53`,
+`encrypted DNS active`, eBPF `sock_ops` attached, SIGTERM restored DNS and
+tore down the firewall rules. `albus cleanup` afterwards reported
+`cleanup complete` and left the regular `resolv.conf` file in place.
+`--doh false` is a kernel-only diagnostic flag, not a production setting.
+
 ## WSL-specific limits
 
-- `/etc/resolv.conf` is a symlink to `/mnt/wsl/resolv.conf`. The resolver's
-  security check refuses to follow it, so a plain `albus run` or a default
-  service start fails with
+- The default generated `/etc/resolv.conf` symlink makes a plain `albus run`
+  fail with
   `security violation: refusing to follow resolv.conf symlink to /mnt/wsl/resolv.conf`.
-  The fallback behaviour was deliberately not changed; use `--doh false` for
-  kernel-only diagnostics, not as a production configuration.
-- ETXTBSY was **not reproduced**: re-running `service install` with the daemon
-  active, and even copying over the running binary, succeeded on this kernel.
-  The real-Linux reinstall-over-running-service case still needs testing on a
-  physical kernel.
+  The workaround above keeps the security rule intact.
+- ETXTBSY was **not reproduced by a naive `cp` over a running service** in an
+  earlier attempt, but that attempt did not prove the installed binary was
+  actually executing at copy time. A later hermetic test did reproduce
+  `Os { code: 26, kind: ExecutableFileBusy }` with a definitely-running
+  executable, and the atomic-replacement fix passes that test. With a real
+  service running from `/usr/local/bin/albus` (`/proc/<pid>/exe` confirmed),
+  re-running `service install` succeeded after the fix.
 - Effective end-to-end DPI evasion against a real middlebox: **not tested**.
 - Runtime effect of every systemd hardening directive on a physical host:
   **not tested**; WSL only showed the absence of SIGSYS.
