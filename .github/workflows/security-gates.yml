@@ -173,4 +173,4 @@ jobs:
         run: |
           uname -r
           cargo build --release --locked
-          sudo ./scripts/dpi_sim.sh
+          sudo bash ./scripts/dpi_sim.sh
