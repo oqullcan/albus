@@ -228,11 +228,15 @@ pub(crate) fn is_transient_recv_error(e: &std::io::Error) -> bool {
     )
 }
 
-/// `accept` failures that only mean "try again": descriptor exhaustion on
-/// Linux (EMFILE/ENFILE), an aborted connection (ECONNABORTED/WSAECONNABORTED)
-/// or a signal interrupt (EINTR).
+/// `accept` failures that only mean "try again": descriptor exhaustion
+/// (EMFILE/ENFILE/WSAEMFILE), an aborted connection
+/// (ECONNABORTED/WSAECONNABORTED), a signal interrupt (EINTR), or transient
+/// resource/protocol errors (ENOBUFS, ENOMEM, EPROTO).
 fn transient_accept_error(e: &std::io::Error) -> bool {
-    matches!(e.raw_os_error(), Some(24 | 23 | 103 | 4 | 10053))
+    matches!(
+        e.raw_os_error(),
+        Some(24 | 23 | 103 | 4 | 10053 | 105 | 12 | 71 | 10024)
+    )
 }
 
 use super::cache::DnsCache;
@@ -1895,7 +1899,7 @@ mod tcp_tests {
 
     #[test]
     fn accept_error_classification_distinguishes_transient_from_permanent() {
-        for code in [24, 23, 103, 4, 10053] {
+        for code in [24, 23, 103, 4, 10053, 105, 12, 71, 10024] {
             let error = std::io::Error::from_raw_os_error(code);
             assert!(
                 transient_accept_error(&error),
