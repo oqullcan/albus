@@ -292,15 +292,55 @@ fn paths_refer_to_same_file(
 
 /// Pins the installed binary to 0755, ignoring the copy source's mode.
 #[cfg(unix)]
-fn normalize_installed_mode() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+fn normalize_binary_mode(path: &Path) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(SYSTEM_BIN_PATH, fs::Permissions::from_mode(0o755))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
     Ok(())
 }
 
 #[cfg(not(unix))]
-fn normalize_installed_mode() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+fn normalize_binary_mode(_path: &Path) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     Ok(())
+}
+
+/// Replaces the installed binary atomically. Writing the temp file in the
+/// same directory keeps rename on one filesystem and avoids ETXTBSY on the
+/// running executable; a failed write leaves the previous binary untouched.
+fn install_binary(
+    src: &Path,
+    dst: &Path,
+    src_len: u64,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use std::fs::OpenOptions;
+    use std::io;
+
+    let parent = dst
+        .parent()
+        .ok_or("installed binary has no parent directory")?;
+    let name = dst
+        .file_name()
+        .ok_or("installed binary has no file name")?
+        .to_string_lossy();
+    let temp = parent.join(format!(".{name}.tmp-{}", std::process::id()));
+
+    let result = (|| -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let mut source = fs::File::open(src)?;
+        let mut staged = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        io::copy(&mut source, &mut staged)?;
+        staged.sync_all()?;
+        drop(staged);
+        normalize_binary_mode(&temp)?;
+        fs::rename(&temp, dst)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result?;
+    verify_copy_transferred(src, dst, src_len)
 }
 
 /// Rejects a zero-byte or truncated copy, including a self-copy.
@@ -690,18 +730,7 @@ fn install_service(args: &RunArgs) -> Result<(), Box<dyn std::error::Error + Sen
         }
     }
     let src_len = fs::metadata(&exe_path)?.len();
-    fs::copy(&exe_path, SYSTEM_BIN_PATH).map_err(|e| {
-        format!(
-            "failed to copy {} to {}: {} — aborting install (refusing caller-controlled fallback)",
-            exe_path.display(),
-            SYSTEM_BIN_PATH,
-            e
-        )
-    })?;
-    // Pin the mode: copy propagates caller-controlled source permissions.
-    normalize_installed_mode()?;
-
-    verify_copy_transferred(&exe_path, Path::new(SYSTEM_BIN_PATH), src_len)?;
+    install_binary(&exe_path, Path::new(SYSTEM_BIN_PATH), src_len)?;
     let exe_str = verify_installed_binary()?;
 
     let exec_start = build_run_command(&exe_str, args)?;
@@ -727,6 +756,15 @@ fn install_service(args: &RunArgs) -> Result<(), Box<dyn std::error::Error + Sen
         .status()?;
     if !enable.success() {
         return Err("systemctl enable --now albus.service failed".into());
+    }
+    // `enable --now` leaves an already active unit running on its old image.
+    let active = systemctl().args(["is-active", "albus.service"]).output()?;
+    if active.status.success() && String::from_utf8_lossy(&active.stdout).trim() == "active" {
+        let restart = systemctl().args(["restart", "albus.service"]).status()?;
+        if !restart.success() {
+            return Err("systemctl restart albus.service failed after reinstall".into());
+        }
+        crate::output::ok("restarted running albus.service with the new binary");
     }
 
     crate::output::ok("binary installed to /usr/local/bin/albus");
@@ -938,6 +976,83 @@ fn stop_service() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn install_binary_replaces_a_running_executable() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::PathBuf;
+        use std::process::{Command, Stdio};
+
+        let shell = ["/bin/sh", "/usr/bin/sh"]
+            .iter()
+            .map(PathBuf::from)
+            .find(|p| p.exists());
+        let Some(shell) = shell else {
+            eprintln!("skipping: no POSIX shell available");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("albus-etxtbsy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let running = dir.join("running-sh");
+        fs::copy(&shell, &running).expect("seed shell");
+        fs::set_permissions(&running, fs::Permissions::from_mode(0o755)).expect("chmod shell");
+
+        // `true` prevents the shell from exec'ing sleep: the copied executable
+        // stays mapped for the whole child lifetime.
+        let mut child = Command::new(&running)
+            .args(["-c", "sleep 5; true"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn running shell");
+
+        let src_len = fs::metadata(&shell).expect("source metadata").len();
+        let result = install_binary(&shell, &running, src_len);
+
+        let _ = child.kill();
+        let _ = child.wait();
+
+        if let Err(ref err) = result {
+            let raw = err
+                .downcast_ref::<std::io::Error>()
+                .and_then(|e| e.raw_os_error());
+            eprintln!("install over running binary failed: {err:?} (raw_os_error={raw:?})");
+        }
+        assert!(
+            result.is_ok(),
+            "atomic replacement must succeed over a running executable"
+        );
+        assert_eq!(fs::metadata(&running).expect("replaced").len(), src_len);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_staging_leaves_previous_binary_untouched() {
+        let dir = std::env::temp_dir().join(format!("albus-staging-fail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let dst = dir.join("albus");
+        let src = dir.join("new-binary");
+        fs::write(&dst, b"OLD-BINARY").expect("seed installed binary");
+        fs::write(&src, b"NEW-BINARY-WITH-MORE-BYTES").expect("seed new binary");
+        // Occupy the staging path so O_CREAT|O_EXCL fails before touching dst.
+        let temp = dir.join(format!(".albus.tmp-{}", std::process::id()));
+        fs::create_dir(&temp).expect("block staging path");
+
+        let src_len = fs::metadata(&src).expect("source metadata").len();
+        let result = install_binary(&src, &dst, src_len);
+        assert!(result.is_err(), "staging failure must be reported");
+        assert_eq!(
+            fs::read(&dst).expect("previous binary still readable"),
+            b"OLD-BINARY",
+            "a failed staging must not corrupt the installed binary"
+        );
+        let _ = fs::remove_dir(&temp);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     fn hardened_unit() -> String {
         build_unit_content("/usr/local/bin/albus run", "/usr/local/bin/albus cleanup")
