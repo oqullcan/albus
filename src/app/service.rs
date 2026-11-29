@@ -629,8 +629,9 @@ RestrictNamespaces=true
 LockPersonality=true
 # eBPF needs bpf() and perf_event_open() beyond the @system-service set.
 SystemCallFilter=@system-service bpf perf_event_open
-# A denied syscall must not SIGSYS the daemon: Restart=always would loop and
-# every ExecStopPost would briefly lift the kill-switch again.
+# Denied syscalls return EPERM instead of SIGSYS-killing the daemon. This trades
+# strict kill-on-violation for a chance to handle the error; it does not by
+# itself prevent restart loops if the daemon still exits on EPERM.
 SystemCallErrorNumber=EPERM
 # W2-01: this was the whole host /run. Under ProtectSystem=strict the
 # ReadWritePaths entries are the ONLY writable subtrees, and CAP_DAC_OVERRIDE

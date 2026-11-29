@@ -8,7 +8,8 @@ behave differently.
 
 On Windows, install WSL2 if needed (`wsl --install -d Ubuntu-24.04`) and reboot
 when prompted. An already installed distro can be used instead; no second
-distro is required.
+distro is required. The checks recorded here used an existing Ubuntu 26.04.1
+distro.
 
 Inside WSL, enable systemd:
 
@@ -48,12 +49,15 @@ slower, and the permission-related tests behave differently there.
 - `albus service install` and `systemctl start albus.service`: unit installed,
   service reached `active` at least once
 - `systemd-analyze security albus.service` ran; the journal showed no
-  `signal=SYS`, `status=31`, `SIGSYS` or `EPERM`
+  `signal=SYS`, `status=31`, `SIGSYS` or `EPERM`. That journal predates the
+  `SystemCallErrorNumber=EPERM` directive, so it only confirms no denied
+  syscall was observed, not that the new directive works.
 - `albus run --ports 443 --doh false` loaded and attached the eBPF `sock_ops`
   program on cgroup v2 (`/sys/fs/cgroup`, 6 readers, 6 CPUs) and shut down
   cleanly on SIGTERM
-- QUIC/STUN blocking and the DNS kill-switch iptables rules were installed and
-  torn down by the engine
+- The engine logged QUIC and STUN blocking, DNS kill-switch activation and a
+  firewall teardown that removed 12 rules. The rules were not independently
+  inspected with `iptables -S`.
 
 ## WSL-specific limits
 
