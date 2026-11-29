@@ -1,15 +1,16 @@
 # Verifying systemd hardening on a real host
 
-`scripts/verify-systemd-hardening.sh` checks each hardening directive in
-`albus.service` individually. It was written but **not executed** by the
-developer; it must be run by someone with a real Linux host and root access.
+`scripts/verify-systemd-hardening.sh` checks each of the eight hardening
+directives in `albus.service` that were added without runtime verification.
+It was written but **not executed** by the developer; it must be run by someone
+with a real Linux host and root access.
 
 ## Usage
 
 Install and start the service first, then:
 
 ```bash
-sudo ./scripts/verify-systemd-hardening.sh
+sudo bash ./scripts/verify-systemd-hardening.sh
 ```
 
 The script warns before it begins, creates one temporary drop-in per directive

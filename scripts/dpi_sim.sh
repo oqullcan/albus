@@ -82,8 +82,8 @@ client_probe() {
 echo "=== STAGE A: without albus (expect RST) ==="
 stage_a=$(client_probe); a_rc=$?
 printf '%s\n' "$stage_a"
-if [ "$a_rc" -eq 0 ]; then
-  echo "STAGE_A_FAIL: connection succeeded without the middlebox rule firing (false negative)"
+if [ "$a_rc" -eq 0 ] || ! printf '%s\n' "$stage_a" | grep -Eq 'errno=104|ECONNRESET|Connection reset by peer'; then
+  echo "STAGE_A_FAIL: RST was not proven (rc=$a_rc); server/cert/timeout errors are not a valid Stage A"
   exit 4
 fi
 echo "STAGE_A_PASS: connection reset without albus"

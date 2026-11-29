@@ -7,7 +7,7 @@
 set -uo pipefail
 
 if [ "$(id -u)" -ne 0 ]; then
-  echo "ERROR: run as root: sudo ./scripts/verify-systemd-hardening.sh" >&2
+  echo "ERROR: run as root: sudo bash ./scripts/verify-systemd-hardening.sh" >&2
   exit 1
 fi
 
