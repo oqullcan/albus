@@ -629,6 +629,9 @@ RestrictNamespaces=true
 LockPersonality=true
 # eBPF needs bpf() and perf_event_open() beyond the @system-service set.
 SystemCallFilter=@system-service bpf perf_event_open
+# A denied syscall must not SIGSYS the daemon: Restart=always would loop and
+# every ExecStopPost would briefly lift the kill-switch again.
+SystemCallErrorNumber=EPERM
 # W2-01: this was the whole host /run. Under ProtectSystem=strict the
 # ReadWritePaths entries are the ONLY writable subtrees, and CAP_DAC_OVERRIDE
 # is in both capability lists, so granting all of /run removed the ownership
@@ -973,6 +976,11 @@ mod tests {
     #[test]
     fn unit_filters_syscalls_but_allows_ebpf() {
         assert!(hardened_unit().contains("SystemCallFilter=@system-service bpf perf_event_open\n"));
+    }
+
+    #[test]
+    fn unit_denies_blocked_syscalls_with_eperm_instead_of_sigsys() {
+        assert!(hardened_unit().contains("SystemCallErrorNumber=EPERM\n"));
     }
 
     #[test]
