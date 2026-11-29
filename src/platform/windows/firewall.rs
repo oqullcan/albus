@@ -271,6 +271,16 @@ mod tests {
     }
 
     #[test]
+    fn powershell_executor_propagates_terminating_errors() {
+        let result = PowerShellFirewall
+            .run("Get-NetFirewallRule -DisplayName '__albus_nonexistent__' -ErrorAction Stop");
+        assert!(
+            result.is_err(),
+            "a terminating cmdlet error must not be swallowed by exit 0: {result:?}"
+        );
+    }
+
+    #[test]
     fn powershell_executor_loads_netsecurity_module() {
         // A harmless read proves the module is available under -Command;
         // without an explicit import this exits 1 with empty output.
