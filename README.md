@@ -62,6 +62,9 @@ Real-kernel CI coverage is described in [docs/dpi-simulation.md](docs/dpi-simula
 per-directive systemd checks are in
 [docs/systemd-hardening-verification.md](docs/systemd-hardening-verification.md).
 
+`albus run` prints a compact status summary and quiet event lines by default;
+`--verbose` restores the raw timestamped logs.
+
 ## Commands
 
 | Command | Purpose |
