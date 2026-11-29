@@ -151,3 +151,26 @@ jobs:
           cat /tmp/albus-kernel.log
           dmesg | tail -50 || true
           exit 1
+
+  # End-to-end DPI simulation in network namespaces. Hosted runner support for
+  # netns, xt_string and the TTL trick is not guaranteed, so this is advisory.
+  dpi-sim:
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install Rust 1.88.0
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.88.0
+
+      - name: Install network simulator dependencies
+        run: sudo apt-get update && sudo apt-get install -y clang llvm linux-headers-generic linux-libc-dev iproute2 iptables openssl
+
+      - name: Run DPI simulator
+        shell: bash
+        run: |
+          uname -r
+          cargo build --release --locked
+          sudo ./scripts/dpi_sim.sh
