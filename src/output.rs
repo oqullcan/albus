@@ -2,10 +2,10 @@
 
 use std::fmt::{self as std_fmt, Debug};
 use std::io::{IsTerminal, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::field::{Field, Visit};
 use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::fmt::format::Writer;
@@ -20,6 +20,8 @@ const YELLOW: &str = "\x1b[33m";
 const RED: &str = "\x1b[31m";
 const CYAN: &str = "\x1b[36m";
 const FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+static INJECT_WINDOW_START: AtomicU64 = AtomicU64::new(0);
+static INJECT_COUNT: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(windows)]
 fn enable_ansi() {
@@ -197,6 +199,40 @@ pub fn init_tracing(verbose: bool) {
     }
 }
 
+fn rate_from_counts(count: u64, elapsed_secs: u64) -> u64 {
+    count.checked_div(elapsed_secs).unwrap_or(0)
+}
+
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+/// Counts injection events without printing every packet.
+pub fn note_inject() {
+    let _ =
+        INJECT_WINDOW_START.compare_exchange(0, now_millis(), Ordering::SeqCst, Ordering::SeqCst);
+    INJECT_COUNT.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Returns the rate once a second has elapsed, then resets the window.
+pub fn flush_inject_rate(_now: Instant) -> Option<u64> {
+    let start = INJECT_WINDOW_START.load(Ordering::SeqCst);
+    if start == 0 {
+        return None;
+    }
+    let now = now_millis();
+    let elapsed = now.saturating_sub(start) / 1000;
+    if elapsed == 0 {
+        return None;
+    }
+    let count = INJECT_COUNT.swap(0, Ordering::SeqCst);
+    INJECT_WINDOW_START.store(now, Ordering::SeqCst);
+    Some(rate_from_counts(count, elapsed))
+}
+
 /// Print a success line.
 pub fn ok(message: &str) {
     let message = sanitize(message);
@@ -302,6 +338,17 @@ pub fn spinner_ok<T>(message: &str, operation: impl FnOnce() -> T) -> T {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inject_rate_counts_only_last_window() {
+        assert_eq!(rate_from_counts(128, 1), 128);
+        assert_eq!(rate_from_counts(128, 0), 0);
+    }
+
+    #[test]
+    fn flush_inject_rate_is_none_without_events() {
+        assert_eq!(flush_inject_rate(std::time::Instant::now()), None);
+    }
 
     #[test]
     fn quiet_event_line_aligns_verbs_without_level_or_target() {

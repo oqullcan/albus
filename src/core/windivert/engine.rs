@@ -440,23 +440,16 @@ impl PacketManager {
                                     fake = build_fake(packet, payload, ttl, bad_cs);
                                     state.done = true;
 
-                                    let mut dst_desc = format!("{}:{}", t.dst_ip, t.dst_port);
+                                    let mut _dst_desc = format!("{}:{}", t.dst_ip, t.dst_port);
                                     if let (Some(server), Some(rt)) = (&dns_server, &rt) {
                                         if let IpAddr::V4(v4) = t.dst_ip {
                                             if let Some(domain) = rt.block_on(server.pop_domain(v4))
                                             {
-                                                dst_desc = format!("{}:{}", domain, t.dst_port);
+                                                _dst_desc = format!("{}:{}", domain, t.dst_port);
                                             }
                                         }
                                     }
-                                    info!(
-                                        event = "inject",
-                                        dst = %dst_desc,
-                                        seq = t.seq,
-                                        ttl,
-                                        bad_cs,
-                                        "fake ClientHello injected"
-                                    );
+                                    crate::output::note_inject();
                                 }
                             }
                         }

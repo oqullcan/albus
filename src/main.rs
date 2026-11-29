@@ -13,6 +13,9 @@ use albus::core::engine::Engine;
 use albus::core::firewall;
 use albus::dns;
 use clap::Parser;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -249,8 +252,24 @@ async fn run_engine(args: RunArgs) -> Result<(), Box<dyn std::error::Error + Sen
     let engine_label = "WinDivert";
     print_run_summary(&cfg, &platform, engine_label);
 
+    let stop_rate = Arc::new(AtomicBool::new(false));
+    let rate_stop = Arc::clone(&stop_rate);
+    let rate_task = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(1));
+        ticker.tick().await;
+        while !rate_stop.load(Ordering::Relaxed) {
+            ticker.tick().await;
+            if let Some(count) = albus::output::flush_inject_rate(std::time::Instant::now()) {
+                tracing::info!(event = "inject", rate = count, "{}", format!("{count}/s"));
+            }
+        }
+    });
+
     let mut engine = Engine::new(cfg)?;
-    engine.run().await
+    let result = engine.run().await;
+    stop_rate.store(true, Ordering::Relaxed);
+    rate_task.abort();
+    result
 }
 
 fn bool_word(on: bool) -> &'static str {

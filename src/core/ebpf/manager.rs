@@ -339,25 +339,17 @@ impl PacketManager {
                     if let Err(e) = raw_socket.send_fake_opts(&conn, payload, optimal_ttl, fake_bad_checksum) {
                         warn!("Failed to inject fake ClientHello: {}", e);
                     } else {
-                        let mut dst_desc = format!("{}:{}", conn.dst_ip, conn.dst_port);
+                        let mut _dst_desc = format!("{}:{}", conn.dst_ip, conn.dst_port);
 
                         if let (Some(server), Some(runtime)) = (&dns_server, &rt) {
                             if let IpAddr::V4(v4) = conn.dst_ip {
                                 if let Some(domain) = runtime.block_on(server.pop_domain(v4)) {
-                                    dst_desc = format!("{}:{}", domain, conn.dst_port);
+                                    _dst_desc = format!("{}:{}", domain, conn.dst_port);
                                 }
                             }
                         }
 
-                        info!(
-                            event = "inject",
-                            dst = %dst_desc,
-                            seq = conn.seq,
-                            ack = conn.ack,
-                            ttl = optimal_ttl,
-                            bad_cs = fake_bad_checksum,
-                            "fake ClientHello injected"
-                        );
+                        crate::output::note_inject();
                     }
                 });
 
