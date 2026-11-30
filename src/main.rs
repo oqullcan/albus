@@ -105,6 +105,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     set_if!(block_ipv6, args.block_ipv6);
                     set_if!(dnssec, args.dnssec);
                     set_if!(pqc, args.pqc);
+                    set_if!(pq_policy, args.pq_policy);
+                    set_if!(ech_policy, args.ech_policy);
                     set_if!(ram_only, args.ram_only);
                     set_if!(verbose, args.verbose);
                     cfg.validate()?;

@@ -1034,6 +1034,8 @@ mod tests {
             ports: None,
             cgroup: None,
             pqc: None,
+            pq_policy: None,
+            ech_policy: None,
             ram_only: None,
             verbose: None,
         }

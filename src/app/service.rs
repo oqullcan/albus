@@ -204,6 +204,8 @@ const EXPLICIT_FLAG_NAMES: &[&str] = &[
     "--doh",
     "--doh-upstream",
     "--doh-bootstrap-ips",
+    "--pq-policy",
+    "--ech-policy",
     "--dnssec",
     "--block-quic",
     "--block-stun",
@@ -1677,6 +1679,8 @@ mod service_flag_propagation_tests {
             ports: None,
             cgroup: None,
             pqc: None,
+            pq_policy: None,
+            ech_policy: None,
             ram_only: None,
             verbose: None,
         }

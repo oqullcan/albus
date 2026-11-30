@@ -184,6 +184,27 @@ mod win {
     }
 }
 
+/// Policy for optional cryptographic features. `Prefer` keeps today's
+/// opportunistic behaviour; `Require` fails closed instead of downgrading.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CryptoPolicy {
+    Off,
+    #[default]
+    Prefer,
+    Require,
+}
+
+impl CryptoPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Prefer => "prefer",
+            Self::Require => "require",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default = "default_mss")]
@@ -230,6 +251,10 @@ pub struct Config {
     pub dnssec: bool,
     #[serde(default = "default_true")]
     pub pqc: bool,
+    #[serde(default)]
+    pub pq_policy: CryptoPolicy,
+    #[serde(default)]
+    pub ech_policy: CryptoPolicy,
     #[serde(default)]
     pub ram_only: bool,
     #[serde(default)]
@@ -294,6 +319,8 @@ impl Default for Config {
             block_ipv6: true,
             dnssec: true,
             pqc: true,
+            pq_policy: CryptoPolicy::Prefer,
+            ech_policy: CryptoPolicy::Prefer,
             ram_only: false,
             verbose: false,
         }
@@ -1095,6 +1122,12 @@ pub fn validate_cgroup_path(path: &str) -> Result<(), Box<dyn std::error::Error 
 impl Config {
     /// Validates tunable ranges to prevent DoS / BPF map overflow / malformed state.
     pub fn validate(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if self.pq_policy == CryptoPolicy::Require && !self.pqc {
+            return Err("pq_policy=require conflicts with pqc=false".into());
+        }
+        if self.ech_policy == CryptoPolicy::Require && !self.doh_enabled {
+            return Err("ech_policy=require conflicts with doh_enabled=false".into());
+        }
         if self.mss < 64 || self.mss > 1460 {
             return Err(format!("invalid mss {} (expected 64..=1460)", self.mss).into());
         }
@@ -1470,6 +1503,26 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crypto_policies_default_to_prefer() {
+        let cfg = Config::default();
+        assert_eq!(cfg.pq_policy, CryptoPolicy::Prefer);
+        assert_eq!(cfg.ech_policy, CryptoPolicy::Prefer);
+    }
+
+    #[test]
+    fn pq_require_rejects_pqc_off() {
+        let cfg = Config {
+            pqc: false,
+            pq_policy: CryptoPolicy::Require,
+            ..Default::default()
+        };
+        assert!(
+            cfg.validate().is_err(),
+            "require cannot be satisfied with pqc disabled"
+        );
+    }
 
     #[test]
     fn default_mss_keeps_github_reachable() {

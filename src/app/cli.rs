@@ -2,6 +2,19 @@
 
 use clap::{Args, Parser, Subcommand};
 
+use crate::app::config::CryptoPolicy;
+
+fn parse_crypto_policy(s: &str) -> Result<CryptoPolicy, String> {
+    match s {
+        "off" => Ok(CryptoPolicy::Off),
+        "prefer" => Ok(CryptoPolicy::Prefer),
+        "require" => Ok(CryptoPolicy::Require),
+        _ => Err(format!(
+            "invalid crypto policy {s} (expected off, prefer or require)"
+        )),
+    }
+}
+
 /// Parses `restore_after_bytes`, rejecting values too small to be useful.
 fn parse_restore_after_bytes(s: &str) -> Result<u32, String> {
     let v: u32 = s
@@ -172,6 +185,14 @@ pub struct ConfigSetArgs {
     #[arg(long, action = clap::ArgAction::Set)]
     pub pqc: Option<bool>,
 
+    /// Post-quantum policy: off, prefer or require (fail closed).
+    #[arg(long, value_parser = parse_crypto_policy)]
+    pub pq_policy: Option<CryptoPolicy>,
+
+    /// ECH policy: off, prefer or require (fail closed).
+    #[arg(long, value_parser = parse_crypto_policy)]
+    pub ech_policy: Option<CryptoPolicy>,
+
     /// Keep state out of persistent storage.
     #[arg(long, action = clap::ArgAction::Set)]
     pub ram_only: Option<bool>,
@@ -306,6 +327,14 @@ pub struct RunArgs {
     #[arg(long, action = clap::ArgAction::Set)]
     pub pqc: Option<bool>,
 
+    /// Post-quantum policy: off, prefer or require (fail closed).
+    #[arg(long, value_parser = parse_crypto_policy)]
+    pub pq_policy: Option<CryptoPolicy>,
+
+    /// ECH policy: off, prefer or require (fail closed).
+    #[arg(long, value_parser = parse_crypto_policy)]
+    pub ech_policy: Option<CryptoPolicy>,
+
     /// Keep volatile state out of persistent storage.
     #[arg(long, action = clap::ArgAction::Set)]
     pub ram_only: Option<bool>,
@@ -400,6 +429,14 @@ impl RunArgs {
                     .join(","),
             );
         }
+        if let Some(v) = self.pq_policy {
+            out.push("--pq-policy".to_string());
+            out.push(v.as_str().to_string());
+        }
+        if let Some(v) = self.ech_policy {
+            out.push("--ech-policy".to_string());
+            out.push(v.as_str().to_string());
+        }
         push!("--dnssec", self.dnssec);
         push!("--block-quic", self.block_quic);
         push!("--block-stun", self.block_stun);
@@ -476,6 +513,23 @@ mod tests {
         // validate() is the single bounds gate for the merged result.
         assert!(cfg.validate().is_ok());
         assert_ne!(before, serde_json::to_string(&cfg).unwrap());
+    }
+
+    #[test]
+    fn crypto_policy_flags_parse_and_propagate() {
+        let args = run_args(&[
+            "albus",
+            "run",
+            "--pq-policy",
+            "require",
+            "--ech-policy",
+            "off",
+        ]);
+        assert_eq!(args.pq_policy, Some(CryptoPolicy::Require));
+        assert_eq!(args.ech_policy, Some(CryptoPolicy::Off));
+        let tokens = args.explicit_flags();
+        assert!(tokens.windows(2).any(|w| w == ["--pq-policy", "require"]));
+        assert!(tokens.windows(2).any(|w| w == ["--ech-policy", "off"]));
     }
 
     #[test]
