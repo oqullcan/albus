@@ -432,7 +432,7 @@ impl SingleDoHClient {
             name: name.to_string(),
             url: upstream.to_string(),
             pqc,
-            pq_policy: CryptoPolicy::Prefer,
+            pq_policy,
             ech_require_failed: false,
             client,
             server_name,
@@ -718,6 +718,7 @@ impl DoHResolver {
         let mut upgraded = self.clone();
         for c in &mut upgraded.clients {
             if c.server_name.is_empty() {
+                c.ech_require_failed = ech_policy == CryptoPolicy::Require;
                 continue;
             }
             let fetched = match cache.get(&c.server_name) {
@@ -764,7 +765,9 @@ impl DoHResolver {
         let clients = self.clients.clone();
         std::thread::spawn(move || {
             for c in &clients {
-                if !c.pqc {
+                if !c.pqc || c.ech_require_failed {
+                    // An ECH-require upstream without ECH must not even send a
+                    // plaintext-SNI probe.
                     continue;
                 }
                 if c.probe_pq_support(Duration::from_secs(4)) {
@@ -905,6 +908,31 @@ mod tests {
         assert_eq!(
             kx_policy_for(true, CryptoPolicy::Off),
             KxPolicy::ClassicalOnly
+        );
+    }
+
+    #[tokio::test]
+    async fn pq_policy_survives_ech_upgrade() {
+        let cache = crate::dns::ech::EchConfigCache::new();
+        let blob = valid_ech_blob();
+        // The blob's public name is cloudflare-ech.com (see valid_ech_blob).
+        cache.insert("cloudflare-ech.com".into(), blob);
+        let mut resolver = DoHResolver::new_with_policies(
+            "https://cloudflare-ech.com/dns-query",
+            &[],
+            true,
+            CryptoPolicy::Require,
+            CryptoPolicy::Require,
+        )
+        .expect("resolver");
+        resolver = resolver
+            .with_ech_upgraded(&cache, CryptoPolicy::Require)
+            .await;
+        assert_eq!(resolver.clients.len(), 1);
+        assert_eq!(resolver.clients[0].pq_policy, CryptoPolicy::Require);
+        assert!(
+            resolver.clients[0].ech.is_some(),
+            "ECH must be active after upgrade"
         );
     }
 
