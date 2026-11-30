@@ -315,6 +315,14 @@ fn summary_rows(cfg: &Config, platform: &str, engine: &str) -> Vec<(String, Stri
                 bool_word(cfg.block_stun)
             ),
         ),
+        (
+            "crypto".into(),
+            format!(
+                "pq {} · ech {}",
+                cfg.pq_policy.as_str(),
+                cfg.ech_policy.as_str()
+            ),
+        ),
     ]
 }
 
@@ -353,6 +361,8 @@ mod tests {
             kill_switch: true,
             block_quic: true,
             block_stun: true,
+            pq_policy: albus::app::config::CryptoPolicy::Require,
+            ech_policy: albus::app::config::CryptoPolicy::Prefer,
             ..Default::default()
         };
         assert_eq!(
@@ -363,6 +373,7 @@ mod tests {
                 ("dns".into(), "127.0.0.1:53 → quad9 · dnssec on".into()),
                 ("dpi".into(), "sock_ops · ports 443".into()),
                 ("guard".into(), "kill-switch on · quic on · stun on".into()),
+                ("crypto".into(), "pq require · ech prefer".into()),
             ]
         );
     }

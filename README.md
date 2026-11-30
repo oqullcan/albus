@@ -63,7 +63,10 @@ per-directive systemd checks are in
 [docs/systemd-hardening-verification.md](docs/systemd-hardening-verification.md).
 
 `albus run` prints a compact status summary and quiet event lines by default;
-`--verbose` restores the raw timestamped logs.
+`--verbose` restores the raw timestamped logs. Crypto policy is configurable:
+`--pq-policy require` offers only post-quantum key exchange and refuses a
+classical downgrade; `--ech-policy require` refuses an upstream with no ECH
+config instead of sending plaintext SNI. Both default to `prefer`.
 
 ## Commands
 

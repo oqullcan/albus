@@ -59,6 +59,13 @@
   without albus) passed; Stage B failed because the adjacent middlebox cannot
   emulate the production TTL trick. Details in `docs/dpi-simulation.md`.
 - End-to-end DPI evasion against a real middlebox: **not tested**.
+- Added `CryptoPolicy` (`off`/`prefer`/`require`) for PQ and ECH with CLI flags
+  (`--pq-policy`, `--ech-policy`) and fail-closed validation. `require` maps PQ
+  to a PQ-only key-exchange offer and refuses an upstream without ECH config.
+- `albus run` summary now shows the effective PQ/ECH policies.
+- Parser mutation tests and the advisory `dpi-sim` job remain in CI; Stage B
+  still fails because the hosted-runner topology cannot emulate the TTL trick,
+  documented in `docs/dpi-simulation.md`.
 
 ## [2.3.0]
 
