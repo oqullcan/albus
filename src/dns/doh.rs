@@ -1,5 +1,6 @@
 //! RFC 8484 DNS-over-HTTPS client with presets, IP bootstrapping, and post-quantum support.
 
+use crate::app::config::CryptoPolicy;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::sync::LazyLock;
@@ -232,6 +233,9 @@ pub struct SingleDoHClient {
     pub name: String,
     pub url: String,
     pub pqc: bool,
+    pq_policy: CryptoPolicy,
+    /// Set when ECH was required but not available for this upstream.
+    ech_require_failed: bool,
     client: reqwest::Client,
     server_name: String,
     bootstrap_addrs: Vec<SocketAddr>,
@@ -242,7 +246,7 @@ pub struct SingleDoHClient {
 }
 
 /// Which key-exchange groups a `ClientConfig` may offer.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum KxPolicy {
     /// Everything the provider offers.
     All,
@@ -250,6 +254,24 @@ enum KxPolicy {
     ClassicalOnly,
     /// PQ only — every classical group removed.
     PqOnly,
+}
+
+fn ech_require_failed(status: &str, policy: CryptoPolicy) -> bool {
+    policy == CryptoPolicy::Require && status != "ech-active"
+}
+
+fn kx_policy_for(pqc: bool, policy: CryptoPolicy) -> KxPolicy {
+    match policy {
+        CryptoPolicy::Off => KxPolicy::ClassicalOnly,
+        CryptoPolicy::Prefer => {
+            if pqc {
+                KxPolicy::All
+            } else {
+                KxPolicy::ClassicalOnly
+            }
+        }
+        CryptoPolicy::Require => KxPolicy::PqOnly,
+    }
 }
 
 /// Single `ClientConfig` construction site for queries and the PQ probe.
@@ -288,18 +310,20 @@ fn build_client_config(
     Ok(client_config)
 }
 
+#[cfg(test)]
 fn tls_client_config(
     pqc: bool,
     ech: Option<rustls::client::EchMode>,
 ) -> Result<rustls::ClientConfig, Box<dyn std::error::Error + Send + Sync>> {
-    build_client_config(
-        if pqc {
-            KxPolicy::All
-        } else {
-            KxPolicy::ClassicalOnly
-        },
-        ech,
-    )
+    tls_client_config_with_policy(pqc, ech, CryptoPolicy::Prefer)
+}
+
+fn tls_client_config_with_policy(
+    pqc: bool,
+    ech: Option<rustls::client::EchMode>,
+    policy: CryptoPolicy,
+) -> Result<rustls::ClientConfig, Box<dyn std::error::Error + Send + Sync>> {
+    build_client_config(kx_policy_for(pqc, policy), ech)
 }
 
 impl SingleDoHClient {
@@ -320,6 +344,24 @@ impl SingleDoHClient {
         custom_bootstrap_ips: &[Ipv4Addr],
         pqc: bool,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Self::new_with_policies(
+            upstream,
+            name,
+            custom_bootstrap_ips,
+            pqc,
+            CryptoPolicy::Prefer,
+            CryptoPolicy::Prefer,
+        )
+    }
+
+    pub fn new_with_policies(
+        upstream: &str,
+        name: &str,
+        custom_bootstrap_ips: &[Ipv4Addr],
+        pqc: bool,
+        pq_policy: CryptoPolicy,
+        _ech_policy: CryptoPolicy,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         if !upstream.starts_with("https://") {
             return Err(format!("DoH upstream must use https:// (got {:?})", upstream).into());
         }
@@ -330,7 +372,7 @@ impl SingleDoHClient {
                 );
             }
         }
-        let client_config = tls_client_config(pqc, None)?;
+        let client_config = tls_client_config_with_policy(pqc, None, pq_policy)?;
 
         let mut builder = Self::hardened_builder(client_config);
 
@@ -390,6 +432,8 @@ impl SingleDoHClient {
             name: name.to_string(),
             url: upstream.to_string(),
             pqc,
+            pq_policy: CryptoPolicy::Prefer,
+            ech_require_failed: false,
             client,
             server_name,
             bootstrap_addrs: dial_addrs,
@@ -411,10 +455,11 @@ impl SingleDoHClient {
             Err(_) => return "plain-invalid-ech-config",
         };
         let ech_mode = rustls::client::EchMode::from(ech_config);
-        let client_config = match tls_client_config(self.pqc, Some(ech_mode.clone())) {
-            Ok(c) => c,
-            Err(_) => return "plain-ech-build-failed",
-        };
+        let client_config =
+            match tls_client_config_with_policy(self.pqc, Some(ech_mode.clone()), self.pq_policy) {
+                Ok(c) => c,
+                Err(_) => return "plain-ech-build-failed",
+            };
         let mut builder = Self::hardened_builder(client_config);
         if !self.bootstrap_addrs.is_empty() {
             builder = builder.resolve_to_addrs(self.server_name.as_str(), &self.bootstrap_addrs);
@@ -512,6 +557,13 @@ impl SingleDoHClient {
         &self,
         query_wire_bytes: &[u8],
     ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+        if self.ech_require_failed {
+            return Err(format!(
+                "DoH upstream {}: ECH required but not available (refusing plaintext SNI)",
+                self.name
+            )
+            .into());
+        }
         // Cap response size: larger bodies are floods, not DNS.
         const MAX_BODY: usize = 65537;
         let resp = self
@@ -569,6 +621,22 @@ impl DoHResolver {
         custom_bootstrap_ips: &[Ipv4Addr],
         pqc: bool,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Self::new_with_policies(
+            upstreams_csv,
+            custom_bootstrap_ips,
+            pqc,
+            CryptoPolicy::Prefer,
+            CryptoPolicy::Prefer,
+        )
+    }
+
+    pub fn new_with_policies(
+        upstreams_csv: &str,
+        custom_bootstrap_ips: &[Ipv4Addr],
+        pqc: bool,
+        pq_policy: CryptoPolicy,
+        ech_policy: CryptoPolicy,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let mut clients = Vec::new();
 
         for raw in upstreams_csv.split(',') {
@@ -578,7 +646,14 @@ impl DoHResolver {
             }
 
             if let Some((url, _)) = DOH_PRESETS.get(u) {
-                match SingleDoHClient::new(url, u, custom_bootstrap_ips, pqc) {
+                match SingleDoHClient::new_with_policies(
+                    url,
+                    u,
+                    custom_bootstrap_ips,
+                    pqc,
+                    pq_policy,
+                    ech_policy,
+                ) {
                     Ok(client) => clients.push(client),
                     Err(e) => warn!("failed to initialize doh preset {}: {}", u, e),
                 }
@@ -587,7 +662,14 @@ impl DoHResolver {
                     .ok()
                     .and_then(|p| p.host_str().map(|s| s.to_string()))
                     .unwrap_or_else(|| "custom".to_string());
-                match SingleDoHClient::new(u, &name, custom_bootstrap_ips, pqc) {
+                match SingleDoHClient::new_with_policies(
+                    u,
+                    &name,
+                    custom_bootstrap_ips,
+                    pqc,
+                    pq_policy,
+                    ech_policy,
+                ) {
                     Ok(client) => clients.push(client),
                     Err(e) => warn!("failed to initialize custom doh {}: {}", u, e),
                 }
@@ -628,7 +710,11 @@ impl DoHResolver {
     }
 
     /// Returns a copy with ECH enabled where each upstream publishes a config.
-    pub async fn with_ech_upgraded(&self, cache: &crate::dns::ech::EchConfigCache) -> Self {
+    pub async fn with_ech_upgraded(
+        &self,
+        cache: &crate::dns::ech::EchConfigCache,
+        ech_policy: CryptoPolicy,
+    ) -> Self {
         let mut upgraded = self.clone();
         for c in &mut upgraded.clients {
             if c.server_name.is_empty() {
@@ -657,7 +743,9 @@ impl DoHResolver {
                     f
                 }
             };
-            match c.apply_ech(fetched) {
+            let status = c.apply_ech(fetched);
+            c.ech_require_failed = ech_require_failed(status, ech_policy);
+            match status {
                 "ech-active" => info!(
                     "DoH upstream {}: ECH active (SNI encrypted to cover name)",
                     c.name
@@ -805,6 +893,33 @@ mod tests {
     use std::io::{Read as _, Write as _};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+
+    #[test]
+    fn kx_policy_follows_crypto_policy() {
+        assert_eq!(kx_policy_for(true, CryptoPolicy::Prefer), KxPolicy::All);
+        assert_eq!(
+            kx_policy_for(false, CryptoPolicy::Prefer),
+            KxPolicy::ClassicalOnly
+        );
+        assert_eq!(kx_policy_for(true, CryptoPolicy::Require), KxPolicy::PqOnly);
+        assert_eq!(
+            kx_policy_for(true, CryptoPolicy::Off),
+            KxPolicy::ClassicalOnly
+        );
+    }
+
+    #[test]
+    fn ech_require_only_fails_without_ech() {
+        assert!(ech_require_failed(
+            "plain-no-ech-config",
+            CryptoPolicy::Require
+        ));
+        assert!(!ech_require_failed("ech-active", CryptoPolicy::Require));
+        assert!(!ech_require_failed(
+            "plain-no-ech-config",
+            CryptoPolicy::Prefer
+        ));
+    }
 
     #[test]
     fn test_pqc_toggle_true_vs_false_kx_groups() {
@@ -1101,6 +1216,8 @@ mod tests {
             name: "blocked-probe".into(),
             url: format!("https://blocked.invalid:{}/dns-query", port),
             pqc: true,
+            pq_policy: CryptoPolicy::Prefer,
+            ech_require_failed: false,
             client: SingleDoHClient::hardened_builder(tls)
                 .build()
                 .expect("client build"),
@@ -1142,6 +1259,8 @@ mod tests {
             name: "ech-probe".into(),
             url: "https://true.example.com/dns-query".into(),
             pqc: true,
+            pq_policy: CryptoPolicy::Prefer,
+            ech_require_failed: false,
             client: SingleDoHClient::hardened_builder(tls)
                 .build()
                 .expect("client build"),
@@ -1330,6 +1449,8 @@ mod tests {
             name: "test-redirect".into(),
             url: format!("http://127.0.0.1:{}/dns-query", port),
             pqc: false,
+            pq_policy: CryptoPolicy::Prefer,
+            ech_require_failed: false,
             client,
             server_name: String::new(),
             bootstrap_addrs: Vec::new(),
@@ -1379,6 +1500,8 @@ mod tests {
                 name: format!("test-{}", label),
                 url: format!("http://127.0.0.1:{}/dns-query", port),
                 pqc: false,
+                pq_policy: CryptoPolicy::Prefer,
+                ech_require_failed: false,
                 client,
                 server_name: String::new(),
                 bootstrap_addrs: Vec::new(),

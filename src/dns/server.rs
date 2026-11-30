@@ -1,5 +1,6 @@
 //! udp listener on 127.0.0.1:53 forwarding to encrypted doh with dnssec and ipv6 aaaa filtering.
 
+use crate::app::config::CryptoPolicy;
 use std::collections::{HashMap, VecDeque};
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -650,6 +651,7 @@ pub struct DnsServer {
     block_ipv6: bool,
     dnssec: bool,
     pqc: bool,
+    ech_policy: CryptoPolicy,
     cache: Arc<DnsCache>,
     validator: Arc<DnssecValidator>,
     ech_cache: EchConfigCache,
@@ -670,7 +672,33 @@ impl DnsServer {
         dnssec: bool,
         pqc: bool,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let resolver = DoHResolver::new(upstreams_csv, custom_bootstrap_ips, pqc)?;
+        Self::new_with_policies(
+            upstreams_csv,
+            custom_bootstrap_ips,
+            block_ipv6,
+            dnssec,
+            pqc,
+            CryptoPolicy::Prefer,
+            CryptoPolicy::Prefer,
+        )
+    }
+
+    pub fn new_with_policies(
+        upstreams_csv: &str,
+        custom_bootstrap_ips: &[Ipv4Addr],
+        block_ipv6: bool,
+        dnssec: bool,
+        pqc: bool,
+        pq_policy: CryptoPolicy,
+        ech_policy: CryptoPolicy,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let resolver = DoHResolver::new_with_policies(
+            upstreams_csv,
+            custom_bootstrap_ips,
+            pqc,
+            pq_policy,
+            ech_policy,
+        )?;
         let (shutdown_tx, _) = broadcast::channel(1);
 
         Ok(Self {
@@ -679,6 +707,7 @@ impl DnsServer {
             block_ipv6,
             dnssec,
             pqc,
+            ech_policy,
             cache: Arc::new(DnsCache::new(2048)),
             validator: Arc::new(DnssecValidator::new()),
             ech_cache: EchConfigCache::new(),
@@ -730,7 +759,10 @@ impl DnsServer {
         );
 
         let socket = Arc::new(socket);
-        let resolver = self.resolver.with_ech_upgraded(&self.ech_cache).await;
+        let resolver = self
+            .resolver
+            .with_ech_upgraded(&self.ech_cache, self.ech_policy)
+            .await;
         resolver.spawn_pq_probe();
         let tcp_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_TCP_CLIENTS));
         let state = Arc::new(QueryState {

@@ -140,12 +140,14 @@ impl Engine {
         };
 
         let dns_server = if cfg.doh_enabled {
-            Some(Arc::new(DnsServer::new(
+            Some(Arc::new(DnsServer::new_with_policies(
                 &cfg.doh_upstream,
                 &cfg.doh_bootstrap_ips,
                 cfg.block_ipv6,
                 cfg.dnssec,
                 cfg.pqc,
+                cfg.pq_policy,
+                cfg.ech_policy,
             )?))
         } else {
             None
