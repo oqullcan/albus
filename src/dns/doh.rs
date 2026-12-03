@@ -350,7 +350,6 @@ impl SingleDoHClient {
             custom_bootstrap_ips,
             pqc,
             CryptoPolicy::Prefer,
-            CryptoPolicy::Prefer,
         )
     }
 
@@ -360,7 +359,6 @@ impl SingleDoHClient {
         custom_bootstrap_ips: &[Ipv4Addr],
         pqc: bool,
         pq_policy: CryptoPolicy,
-        _ech_policy: CryptoPolicy,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         if !upstream.starts_with("https://") {
             return Err(format!("DoH upstream must use https:// (got {:?})", upstream).into());
@@ -626,7 +624,6 @@ impl DoHResolver {
             custom_bootstrap_ips,
             pqc,
             CryptoPolicy::Prefer,
-            CryptoPolicy::Prefer,
         )
     }
 
@@ -635,7 +632,6 @@ impl DoHResolver {
         custom_bootstrap_ips: &[Ipv4Addr],
         pqc: bool,
         pq_policy: CryptoPolicy,
-        ech_policy: CryptoPolicy,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let mut clients = Vec::new();
 
@@ -652,7 +648,6 @@ impl DoHResolver {
                     custom_bootstrap_ips,
                     pqc,
                     pq_policy,
-                    ech_policy,
                 ) {
                     Ok(client) => clients.push(client),
                     Err(e) => warn!("failed to initialize doh preset {}: {}", u, e),
@@ -668,7 +663,6 @@ impl DoHResolver {
                     custom_bootstrap_ips,
                     pqc,
                     pq_policy,
-                    ech_policy,
                 ) {
                     Ok(client) => clients.push(client),
                     Err(e) => warn!("failed to initialize custom doh {}: {}", u, e),
@@ -898,6 +892,43 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn constructor_stores_pq_policy() {
+        let c = SingleDoHClient::new_with_policies(
+            "https://example.invalid/dns-query",
+            "example",
+            &[],
+            true,
+            CryptoPolicy::Require,
+        )
+        .expect("client");
+        assert_eq!(c.pq_policy, CryptoPolicy::Require);
+    }
+
+    #[tokio::test]
+    async fn ech_require_flags_empty_server_name() {
+        let tls = tls_client_config(false, None).expect("tls config");
+        let c = SingleDoHClient {
+            name: "empty".into(),
+            url: "https://example.invalid/dns-query".into(),
+            pqc: false,
+            pq_policy: CryptoPolicy::Prefer,
+            ech_require_failed: false,
+            client: SingleDoHClient::hardened_builder(tls)
+                .build()
+                .expect("client build"),
+            server_name: String::new(),
+            bootstrap_addrs: Vec::new(),
+            ech: None,
+        };
+        let resolver = DoHResolver { clients: vec![c] };
+        let cache = crate::dns::ech::EchConfigCache::new();
+        let upgraded = resolver
+            .with_ech_upgraded(&cache, CryptoPolicy::Require)
+            .await;
+        assert!(upgraded.clients[0].ech_require_failed);
+    }
+
+    #[test]
     fn kx_policy_follows_crypto_policy() {
         assert_eq!(kx_policy_for(true, CryptoPolicy::Prefer), KxPolicy::All);
         assert_eq!(
@@ -921,7 +952,6 @@ mod tests {
             "https://cloudflare-ech.com/dns-query",
             &[],
             true,
-            CryptoPolicy::Require,
             CryptoPolicy::Require,
         )
         .expect("resolver");

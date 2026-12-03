@@ -692,13 +692,8 @@ impl DnsServer {
         pq_policy: CryptoPolicy,
         ech_policy: CryptoPolicy,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let resolver = DoHResolver::new_with_policies(
-            upstreams_csv,
-            custom_bootstrap_ips,
-            pqc,
-            pq_policy,
-            ech_policy,
-        )?;
+        let resolver =
+            DoHResolver::new_with_policies(upstreams_csv, custom_bootstrap_ips, pqc, pq_policy)?;
         let (shutdown_tx, _) = broadcast::channel(1);
 
         Ok(Self {
