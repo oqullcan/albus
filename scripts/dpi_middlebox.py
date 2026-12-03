@@ -60,6 +60,16 @@ def sni_from_payload(payload: bytes) -> bytes:
     return b""
 
 
+def packet_from_payload(payload: bytes) -> IP | None:
+    """NetfilterQueue.get_payload() returns raw bytes starting at the IP header."""
+    if not isinstance(payload, (bytes, bytearray)) or len(payload) < 20:
+        return None
+    try:
+        return IP(bytes(payload))
+    except Exception:
+        return None
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--queue", type=int, default=0)
@@ -67,8 +77,8 @@ def main() -> None:
     flows: dict[tuple[str, int, str, int], str] = {}
 
     def handle(packet):
-        ip = packet.get_payload()
-        if not isinstance(ip, IP) or TCP not in ip or Raw not in ip:
+        ip = packet_from_payload(packet.get_payload())
+        if ip is None or TCP not in ip or Raw not in ip:
             packet.accept()
             return
         tcp = ip[TCP]
