@@ -11,7 +11,7 @@ import argparse
 import sys
 
 try:
-    import NetfilterQueue
+    from netfilterqueue import NetfilterQueue
     from scapy.all import IP, TCP, Raw, send
 except ImportError as exc:  # pragma: no cover - depends on host packages
     print(f"MISSING_DEPENDENCY: {exc}")
@@ -102,7 +102,7 @@ def main() -> None:
         print(f"ALLOW flow={key} sni={sni!r}", flush=True)
         packet.accept()
 
-    queue = NetfilterQueue.NetfilterQueue()
+    queue = NetfilterQueue()
     queue.bind(args.queue, handle)
     print(f"middlebox ready queue={args.queue}", flush=True)
     try:

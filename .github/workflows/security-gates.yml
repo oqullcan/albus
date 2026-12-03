@@ -180,7 +180,7 @@ jobs:
           echo "netfilterqueue location: $(sudo pip3 show netfilterqueue | grep -i '^Location:' || true)"
           echo "sudo python3 sys.executable: $(sudo python3 -c 'import sys; print(sys.executable); print(sys.path)' 2>&1)"
           echo "import as simulator does:"
-          sudo python3 -c 'import NetfilterQueue, scapy.all; print("IMPORT_OK", NetfilterQueue.__file__)'
+          sudo python3 -c 'from netfilterqueue import NetfilterQueue; import scapy.all; print("IMPORT_OK", NetfilterQueue.__module__)'
 
       - name: Run DPI simulator
         shell: bash
