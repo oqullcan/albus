@@ -63,6 +63,9 @@
   (`--pq-policy`, `--ech-policy`) and fail-closed validation. `require` maps PQ
   to a PQ-only key-exchange offer and refuses an upstream without ECH config.
 - `albus run` summary now shows the effective PQ/ECH policies.
+- Regression tests proved and fixed a PQ-policy reset during ECH upgrade and an
+  ECH-require bypass for empty server names; docs now state the bootstrap limit
+  of `require` (initial ECH config fetch/pre-upgrade queries are not covered).
 - Parser mutation tests and the advisory `dpi-sim` job remain in CI; Stage B
   still fails because the hosted-runner topology cannot emulate the TTL trick,
   documented in `docs/dpi-simulation.md`.
