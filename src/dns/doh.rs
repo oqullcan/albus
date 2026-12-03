@@ -101,16 +101,17 @@ pub static DOH_PRESETS_V6: LazyLock<HashMap<&'static str, &'static [Ipv6Addr]>> 
         m
     });
 
-fn is_pq_kx_group(name: &str) -> bool {
-    let u = name.to_uppercase().replace(['-', '_', ' '], "");
-    u.contains("MLKEM")
-        || u.contains("KYBER")
-        || u.contains("XWING")
-        || u.contains("X25519MLKEM")
-        || u.contains("SNTRUP")
-        || u.contains("FRODO")
-        || u.contains("BIKE")
-        || u.contains("HQC")
+// "PQ only" means no classical-only group is offered. RFC 10024 hybrid groups
+// such as X25519MLKEM768 count as PQ; this does not guarantee pure ML-KEM.
+fn is_pq_named_group(group: rustls::NamedGroup) -> bool {
+    matches!(
+        group,
+        rustls::NamedGroup::MLKEM512
+            | rustls::NamedGroup::MLKEM768
+            | rustls::NamedGroup::MLKEM1024
+            | rustls::NamedGroup::secp256r1MLKEM768
+            | rustls::NamedGroup::X25519MLKEM768
+    )
 }
 
 fn is_blocked_bootstrap_ip(ip: &Ipv4Addr) -> bool {
@@ -274,6 +275,24 @@ fn kx_policy_for(pqc: bool, policy: CryptoPolicy) -> KxPolicy {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PqProbeOutcome {
+    pq: bool,
+    group: Option<rustls::NamedGroup>,
+    ech: rustls::client::EchStatus,
+}
+
+fn pq_handshake_outcome(
+    group: Option<rustls::NamedGroup>,
+    ech: rustls::client::EchStatus,
+) -> PqProbeOutcome {
+    PqProbeOutcome {
+        pq: group.map(is_pq_named_group).unwrap_or(false),
+        group,
+        ech,
+    }
+}
+
 /// Single `ClientConfig` construction site for queries and the PQ probe.
 fn build_client_config(
     policy: KxPolicy,
@@ -286,12 +305,10 @@ fn build_client_config(
             // Drop PQ KEMs (case-insensitive ML-KEM/Kyber/X-Wing).
             provider
                 .kx_groups
-                .retain(|kx| !is_pq_kx_group(&format!("{:?}", kx.name())));
+                .retain(|kx| !is_pq_named_group(kx.name()));
         }
         KxPolicy::PqOnly => {
-            provider
-                .kx_groups
-                .retain(|kx| is_pq_kx_group(&format!("{:?}", kx.name())));
+            provider.kx_groups.retain(|kx| is_pq_named_group(kx.name()));
         }
     }
     let mut root_store = rustls::RootCertStore::empty();
@@ -487,31 +504,30 @@ impl SingleDoHClient {
         build_client_config(KxPolicy::PqOnly, self.ech.clone()).map(std::sync::Arc::new)
     }
 
-    /// Checks the upstream negotiates a PQ-only TLS handshake (blocking).
-    pub fn probe_pq_support(&self, per_addr_timeout: Duration) -> bool {
+    /// Checks the upstream negotiates a PQ group and records what was seen (blocking).
+    fn probe_pq_evidence(&self, per_addr_timeout: Duration) -> PqProbeOutcome {
+        let failed = || pq_handshake_outcome(None, rustls::client::EchStatus::NotOffered);
         if !self.pqc || self.server_name.is_empty() || self.bootstrap_addrs.is_empty() {
-            return false;
+            return failed();
         }
         let mut provider = rustls::crypto::aws_lc_rs::default_provider();
-        provider
-            .kx_groups
-            .retain(|kx| is_pq_kx_group(&format!("{:?}", kx.name())));
+        provider.kx_groups.retain(|kx| is_pq_named_group(kx.name()));
         if provider.kx_groups.is_empty() {
-            return false;
+            return failed();
         }
         // Inherit ECH from the upgraded client: never rebuild a plaintext-SNI
         // config for the true hostname after ECH confidentiality was established.
         // Destination screening and timeouts below are unchanged.
         let config = match self.probe_client_config() {
             Ok(c) => c,
-            Err(_) => return false,
+            Err(_) => return failed(),
         };
         let server_name = if let Ok(ip) = self.server_name.parse::<std::net::IpAddr>() {
             rustls::pki_types::ServerName::from(ip)
         } else {
             match rustls::pki_types::ServerName::try_from(self.server_name.clone()) {
                 Ok(n) => n,
-                Err(_) => return false,
+                Err(_) => return failed(),
             }
         };
         let candidates: Vec<&SocketAddr> = self
@@ -521,7 +537,7 @@ impl SingleDoHClient {
             .filter(|a| !socket_addr_is_blocked(a))
             .collect();
         if candidates.is_empty() {
-            return false;
+            return failed();
         }
         for addr in candidates {
             let sock = match std::net::TcpStream::connect_timeout(addr, per_addr_timeout) {
@@ -533,13 +549,17 @@ impl SingleDoHClient {
             let mut conn = match rustls::ClientConnection::new(config.clone(), server_name.clone())
             {
                 Ok(c) => c,
-                Err(_) => return false,
+                Err(_) => return failed(),
             };
             let mut sock = sock;
             loop {
                 if !conn.is_handshaking() {
+                    let outcome = pq_handshake_outcome(
+                        conn.negotiated_key_exchange_group().map(|kx| kx.name()),
+                        conn.ech_status(),
+                    );
                     let _ = sock.shutdown(std::net::Shutdown::Both);
-                    return true;
+                    return outcome;
                 }
                 match conn.complete_io(&mut sock) {
                     Ok(_) => continue,
@@ -547,7 +567,11 @@ impl SingleDoHClient {
                 }
             }
         }
-        false
+        failed()
+    }
+
+    pub fn probe_pq_support(&self, per_addr_timeout: Duration) -> bool {
+        self.probe_pq_evidence(per_addr_timeout).pq
     }
 
     /// Sends a DNS wire-format query over HTTP POST.
@@ -764,15 +788,20 @@ impl DoHResolver {
                     // plaintext-SNI probe.
                     continue;
                 }
-                if c.probe_pq_support(Duration::from_secs(4)) {
+                let outcome = c.probe_pq_evidence(Duration::from_secs(4));
+                let group = match outcome.group {
+                    Some(g) => format!("{g:?}"),
+                    None => "none".to_string(),
+                };
+                if outcome.pq {
                     info!(
-                        "DoH upstream {}: post-quantum KEM handshake OK (PQ-only offer accepted)",
-                        c.name
+                        "DoH upstream {}: PQ handshake OK (negotiated group {}, ech={:?})",
+                        c.name, group, outcome.ech
                     );
                 } else {
                     warn!(
-                        "DoH upstream {}: PQ-only handshake failed — TLS falls back to classical KEX despite pqc=true",
-                        c.name
+                        "DoH upstream {}: PQ handshake failed (negotiated group {}, ech={:?}) — no PQ group accepted despite pqc=true",
+                        c.name, group, outcome.ech
                     );
                 }
             }
@@ -942,6 +971,33 @@ mod tests {
         );
     }
 
+    #[test]
+    fn pq_named_group_classification_is_explicit() {
+        assert!(is_pq_named_group(rustls::NamedGroup::MLKEM768));
+        assert!(is_pq_named_group(rustls::NamedGroup::X25519MLKEM768));
+        assert!(is_pq_named_group(rustls::NamedGroup::secp256r1MLKEM768));
+        assert!(!is_pq_named_group(rustls::NamedGroup::X25519));
+        assert!(!is_pq_named_group(rustls::NamedGroup::Unknown(0x11ed)));
+    }
+
+    #[test]
+    fn pq_handshake_outcome_requires_pq_group() {
+        let ok = pq_handshake_outcome(
+            Some(rustls::NamedGroup::X25519MLKEM768),
+            rustls::client::EchStatus::Accepted,
+        );
+        assert!(ok.pq);
+        assert_eq!(ok.group, Some(rustls::NamedGroup::X25519MLKEM768));
+        assert_eq!(ok.ech, rustls::client::EchStatus::Accepted);
+
+        let classical = pq_handshake_outcome(
+            Some(rustls::NamedGroup::X25519),
+            rustls::client::EchStatus::NotOffered,
+        );
+        assert!(!classical.pq);
+        assert!(!pq_handshake_outcome(None, rustls::client::EchStatus::NotOffered).pq);
+    }
+
     #[tokio::test]
     async fn pq_policy_survives_ech_upgrade() {
         let cache = crate::dns::ech::EchConfigCache::new();
@@ -1000,28 +1056,22 @@ mod tests {
         let mut classical_provider = rustls::crypto::aws_lc_rs::default_provider();
         classical_provider
             .kx_groups
-            .retain(|kx| !is_pq_kx_group(&format!("{:?}", kx.name())));
+            .retain(|kx| !is_pq_named_group(kx.name()));
 
         for kx in &classical_provider.kx_groups {
-            let name = format!("{:?}", kx.name());
             assert!(
-                !name.contains("MLKEM"),
-                "Classical provider must not contain ML-KEM"
-            );
-            assert!(
-                !name.contains("Kyber"),
-                "Classical provider must not contain Kyber"
+                !is_pq_named_group(kx.name()),
+                "Classical provider must not contain a PQ group"
             );
         }
 
         let pqc_provider = rustls::crypto::aws_lc_rs::default_provider();
-        let has_pq = pqc_provider.kx_groups.iter().any(|kx| {
-            let name = format!("{:?}", kx.name());
-            name.contains("MLKEM") || name.contains("Kyber")
-        });
         assert!(
-            has_pq,
-            "PQC provider must contain quantum-resistant ML-KEM or Kyber group"
+            pqc_provider
+                .kx_groups
+                .iter()
+                .any(|kx| is_pq_named_group(kx.name())),
+            "PQC provider must contain a PQ group"
         );
     }
 
