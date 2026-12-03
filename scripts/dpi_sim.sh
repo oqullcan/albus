@@ -39,8 +39,8 @@ command -v iptables >/dev/null || { echo "iptables missing"; exit 2; }
 command -v openssl >/dev/null || { echo "openssl missing"; exit 2; }
 command -v tcpdump >/dev/null || { echo "tcpdump missing"; exit 2; }
 command -v python3 >/dev/null || { echo "python3 missing"; exit 2; }
-python3 -c 'import NetfilterQueue, scapy.all' 2>/dev/null || {
-  echo "MISSING_DEPENDENCY: install python3-netfilterqueue and python3-scapy"
+python3 -c 'import NetfilterQueue, scapy.all' 2>&1 || {
+  echo "MISSING_DEPENDENCY: python import failed (see line above)"
   exit 2
 }
 [ -x "$BIN" ] || { echo "build target/release/albus first"; exit 2; }
