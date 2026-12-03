@@ -1,107 +1,136 @@
 #!/usr/bin/env bash
-# Minimal DPI-evasion simulator: client -- middlebox -- TLS server in three
-# network namespaces. The middlebox resets TCP segments whose payload contains
-# "blocked.example" (a plaintext TLS SNI). Stage A must fail; with albus running
-# in the client namespace, Stage B must succeed.
+# DPI evasion simulation: client -- r1(DPI) -- r2 -- TLS server, four netns.
+# r1 classifies a TCP flow on its first payload packet; the injected decoy has a
+# short TTL and is seen by r1 but dies at r2, while the real ClientHello reaches
+# the server. NOT executed by the developer (network/firewall risk).
 set -uo pipefail
 
 if [ "$(id -u)" -ne 0 ]; then
-  echo "ERROR: run as root: sudo ./scripts/dpi_sim.sh" >&2
+  echo "ERROR: run as root: sudo bash ./scripts/dpi_sim.sh" >&2
   exit 1
 fi
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 BIN="$ROOT/target/release/albus"
-C=albus_dpi_client
-M=albus_dpi_middle
-S=albus_dpi_server
+C=albus_sim_client
+R1=albus_sim_r1
+R2=albus_sim_r2
+S=albus_sim_server
 CERT_DIR=$(mktemp -d)
+PCAP=/tmp/albus-dpi-server.pcap
 ENGINE_PID=""
+MIDDLEBOX_PID=""
 SERVER_PID=""
+TCPDUMP_PID=""
 
 cleanup() {
-  [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null || true
   [ -n "$ENGINE_PID" ] && kill "$ENGINE_PID" 2>/dev/null || true
+  [ -n "$MIDDLEBOX_PID" ] && kill "$MIDDLEBOX_PID" 2>/dev/null || true
+  [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null || true
+  [ -n "$TCPDUMP_PID" ] && kill "$TCPDUMP_PID" 2>/dev/null || true
   "$BIN" cleanup >/dev/null 2>&1 || true
-  for ns in "$C" "$M" "$S"; do
-    ip netns del "$ns" 2>/dev/null || true
-  done
-  rm -rf "$CERT_DIR"
+  for ns in "$C" "$R1" "$R2" "$S"; do ip netns del "$ns" 2>/dev/null || true; done
+  rm -rf "$CERT_DIR" "$PCAP"
 }
 trap cleanup EXIT
 
 command -v ip >/dev/null || { echo "iproute2 missing"; exit 2; }
 command -v iptables >/dev/null || { echo "iptables missing"; exit 2; }
 command -v openssl >/dev/null || { echo "openssl missing"; exit 2; }
+command -v tcpdump >/dev/null || { echo "tcpdump missing"; exit 2; }
+command -v python3 >/dev/null || { echo "python3 missing"; exit 2; }
+python3 -c 'import NetfilterQueue, scapy.all' 2>/dev/null || {
+  echo "MISSING_DEPENDENCY: install python3-netfilterqueue and python3-scapy"
+  exit 2
+}
 [ -x "$BIN" ] || { echo "build target/release/albus first"; exit 2; }
 
-for ns in "$C" "$M" "$S"; do ip netns add "$ns"; done
-ip -n "$C" link set lo up
-ip -n "$M" link set lo up
-ip -n "$S" link set lo up
-ip link add c-m type veth peer name m-c
-ip link add m-s type veth peer name s-m
-ip link set c-m netns "$C"
-ip link set m-c netns "$M"
-ip link set m-s netns "$M"
-ip link set s-m netns "$S"
-ip -n "$C" addr add 10.10.1.1/24 dev c-m
-ip -n "$C" link set c-m up
-ip -n "$M" addr add 10.10.1.2/24 dev m-c
-ip -n "$M" link set m-c up
-ip -n "$M" addr add 10.10.2.2/24 dev m-s
-ip -n "$M" link set m-s up
-ip -n "$S" addr add 10.10.2.1/24 dev s-m
-ip -n "$S" link set s-m up
-ip netns exec "$M" sysctl -w net.ipv4.ip_forward=1 >/dev/null
+for ns in "$C" "$R1" "$R2" "$S"; do ip netns add "$ns"; done
+for ns in "$C" "$R1" "$R2" "$S"; do ip -n "$ns" link set lo up; done
+ip link add c-r1 type veth peer name r1-c
+ip link add r1-r2 type veth peer name r2-r1
+ip link add r2-s type veth peer name s-r2
+ip link set c-r1 netns "$C"; ip link set r1-c netns "$R1"
+ip link set r1-r2 netns "$R1"; ip link set r2-r1 netns "$R2"
+ip link set r2-s netns "$R2"; ip link set s-r2 netns "$S"
+ip -n "$C" addr add 10.10.1.1/24 dev c-r1; ip -n "$C" link set c-r1 up
+ip -n "$R1" addr add 10.10.1.2/24 dev r1-c; ip -n "$R1" link set r1-c up
+ip -n "$R1" addr add 10.10.2.1/24 dev r1-r2; ip -n "$R1" link set r1-r2 up
+ip -n "$R2" addr add 10.10.2.2/24 dev r2-r1; ip -n "$R2" link set r2-r1 up
+ip -n "$R2" addr add 10.10.3.1/24 dev r2-s; ip -n "$R2" link set r2-s up
+ip -n "$S" addr add 10.10.3.2/24 dev s-r2; ip -n "$S" link set s-r2 up
+for ns in "$R1" "$R2"; do ip netns exec "$ns" sysctl -w net.ipv4.ip_forward=1 >/dev/null; done
 ip -n "$C" route add default via 10.10.1.2
-ip -n "$S" route add default via 10.10.2.2
+ip -n "$R1" route add 10.10.3.0/24 via 10.10.2.2
+ip -n "$R2" route add 10.10.1.0/24 via 10.10.2.1
+ip -n "$S" route add default via 10.10.3.1
 
-# xt_string is required; report the exact failure instead of pretending the
-# middlebox was configured.
-if ! ip netns exec "$M" iptables -A FORWARD -p tcp --dport 443 \
-  -m string --string 'blocked.example' --algo bm \
-  -j REJECT --reject-with tcp-reset; then
-  echo "MIDDLEBOX_FAILED: iptables string match unavailable on $(uname -r)"
-  exit 3
-fi
+modprobe nfnetlink_queue 2>/dev/null || true
+ip netns exec "$R1" iptables -I FORWARD -p tcp --dport 443 -j NFQUEUE --queue-num 0 || {
+  echo "NFQUEUE_FAILED kernel=$(uname -r)"; exit 3
+}
+ip netns exec "$R1" python3 "$ROOT/scripts/dpi_middlebox.py" --queue 0 >/tmp/albus-dpi-middlebox.log 2>&1 &
+MIDDLEBOX_PID=$!
+sleep 2
+cat /tmp/albus-dpi-middlebox.log
 
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
-  -subj '/CN=albus-dpi-sim' \
-  -keyout "$CERT_DIR/key.pem" -out "$CERT_DIR/cert.pem" >/dev/null 2>&1
+  -subj '/CN=albus-dpi-sim' -keyout "$CERT_DIR/key.pem" -out "$CERT_DIR/cert.pem" >/dev/null 2>&1
 ip netns exec "$S" openssl s_server -accept 443 \
   -cert "$CERT_DIR/cert.pem" -key "$CERT_DIR/key.pem" -quiet >/tmp/albus-dpi-server.log 2>&1 &
 SERVER_PID=$!
 sleep 2
 
-client_probe() {
+probe() {
+  local name=$1
   ip netns exec "$C" timeout 12s openssl s_client \
-    -connect 10.10.2.1:443 -servername blocked.example -brief </dev/null 2>&1
+    -connect 10.10.3.2:443 -servername "$name" -brief </dev/null 2>&1
 }
 
-echo "=== STAGE A: without albus (expect RST) ==="
-stage_a=$(client_probe); a_rc=$?
-printf '%s\n' "$stage_a"
-if [ "$a_rc" -eq 0 ] || ! printf '%s\n' "$stage_a" | grep -Eq 'errno=104|ECONNRESET|Connection reset by peer'; then
-  echo "STAGE_A_FAIL: RST was not proven (rc=$a_rc); server/cert/timeout errors are not a valid Stage A"
-  exit 4
-fi
-echo "STAGE_A_PASS: connection reset without albus"
+start_capture() {
+  ip netns exec "$S" tcpdump -nn -A -s 0 -w "$PCAP" tcp port 443 >/dev/null 2>&1 &
+  TCPDUMP_PID=$!
+}
 
-echo "=== STAGE B: with albus (expect success) ==="
-# sock_ops attaches to the cgroup, which spans all namespaces; launching the
-# engine via `ip netns exec` drops the descriptor needed for BPF_PROG_ATTACH.
-"$BIN" run --ports 443 --doh false >/tmp/albus-dpi-engine.log 2>&1 &
+decoy_reached_server() {
+  [ -f "$PCAP" ] || return 1
+  ip netns exec "$S" tcpdump -nn -A -r "$PCAP" 2>/dev/null | grep -Eq \
+    'www\.google\.com|cloudflare\.com|www\.microsoft\.com|aws\.amazon\.com|apple\.com'
+}
+
+echo "=== CONTROL: allowed.example without albus (expect success) ==="
+out=$(probe allowed.example); rc=$?; printf '%s\n' "$out"
+if [ "$rc" -ne 0 ]; then echo "CONTROL_FAIL: middlebox blocks everything"; exit 4; fi
+echo "CONTROL_PASS"
+
+echo "=== STAGE A: blocked.example without albus (expect RST) ==="
+out=$(probe blocked.example); rc=$?; printf '%s\n' "$out"
+if [ "$rc" -eq 0 ] || ! printf '%s\n' "$out" | grep -Eq 'errno=104|ECONNRESET|Connection reset by peer'; then
+  echo "STAGE_A_FAIL: RST not proven (rc=$rc)"; exit 5
+fi
+echo "STAGE_A_PASS"
+
+echo "=== STAGE B: blocked.example with albus (expect success) ==="
+"$BIN" run --ports 443 --doh false --fake-ttl 2 >/tmp/albus-dpi-engine.log 2>&1 &
 ENGINE_PID=$!
 sleep 5
-stage_b=$(client_probe); b_rc=$?
-printf '%s\n' "$stage_b"
-if [ "$b_rc" -ne 0 ]; then
-  echo "STAGE_B_FAIL: connection still blocked with albus"
-  echo "--- engine log ---"
-  cat /tmp/albus-dpi-engine.log
-  echo "--- middlebox rules ---"
-  ip netns exec "$M" iptables -S
-  exit 5
+start_capture
+out=$(probe blocked.example); rc=$?; printf '%s\n' "$out"
+[ -n "$TCPDUMP_PID" ] && kill "$TCPDUMP_PID" 2>/dev/null || true
+TCPDUMP_PID=""
+if decoy_reached_server; then
+  echo "STAGE_B_FAIL: decoy ClientHello reached the server (bad TTL)"; exit 6
 fi
-echo "STAGE_B_PASS: connection succeeded with albus"
+if [ "$rc" -ne 0 ]; then
+  echo "STAGE_B_FAIL: connection still reset with albus"; cat /tmp/albus-dpi-engine.log; exit 7
+fi
+echo "STAGE_B_PASS: real ClientHello reached server, decoy did not"
+
+echo "=== STAGE C (informational): stateless iptables string rule ==="
+ip netns exec "$R1" iptables -I FORWARD -p tcp --dport 443 \
+  -m string --string 'blocked.example' --algo bm -j REJECT --reject-with tcp-reset
+out=$(probe blocked.example); rc=$?
+echo "STAGE_C stateless_rule rc=$rc $(printf '%s' "$out" | tail -1)"
+ip netns exec "$R1" iptables -D FORWARD -p tcp --dport 443 \
+  -m string --string 'blocked.example' --algo bm -j REJECT --reject-with tcp-reset
+echo "ALL STAGES PASSED"

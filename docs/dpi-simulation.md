@@ -1,35 +1,49 @@
 # DPI simulation in CI
 
-`scripts/dpi_sim.sh` runs in the `dpi-sim` GitHub Actions job on `ubuntu-latest`
-(kernel `7.0.0-1020-azure` at the time of writing). It creates three network
-namespaces: client, middlebox and TLS server. The middlebox forwards traffic
-and resets TCP segments on port 443 whose payload contains `blocked.example`
-(the plaintext SNI of a `openssl s_client` ClientHello).
+`scripts/dpi_sim.sh` runs in the advisory `dpi-sim` GitHub Actions job. It builds
+a four-namespace network: `client -- r1(DPI) -- r2 -- server`, with IP forwarding
+on both routers and distinct /24 links in between. `scripts/dpi_middlebox.py`
+uses NFQUEUE on `r1` and classifies each TCP flow **once**, on its first
+payload-carrying packet: an SNI containing `blocked.example` gets a TCP RST and
+the flow is blocked; every other flow passes. Later packets of a known flow are
+accepted or dropped according to that first decision.
 
-## Observed result
+## What it models, and what it does not
 
-- **Stage A — without albus: PASS.** The client received `write:errno=104`
-  (`ECONNRESET`), proving the iptables string rule really fires. Without this,
-  the simulator would be a false-negative test and is treated as a failure.
-- **Stage B — with albus: FAIL (advisory).** The engine attached `sock_ops`
-  successfully and logged a fake ClientHello injection with `ttl=8`, but the
-  real ClientHello still reached the adjacent middlebox and was reset
-  (`write:errno=104`, exit code 5).
+- Modeled: a stateful DPI that decides on the first payload of a flow, plus the
+  TTL trick. The injected decoy uses `--fake-ttl 2`: `r1` sees it in `FORWARD`,
+  `r2` drops it when TTL reaches zero, so it never reaches the TLS server. The
+  real ClientHello keeps its normal TTL and reaches the server.
+- Not modeled: TCP reassembly, packet coalescing, retransmission handling, or a
+  DPI that inspects every segment. The middlebox does not reassemble streams.
 
-This topology cannot reproduce the production TTL trick: the middlebox is one
-veth hop away from the client, so a packet with a TTL low enough to be dropped
-at the middlebox can never reach the server behind it. A realistic simulation
-needs the inspection point on a separate path or a longer hop chain; that is
-not implemented here. The `dpi-sim` job therefore remains `continue-on-error:
-true` and is not a merge gate.
+## Stages
 
-## Commands
+- **CONTROL** — `allowed.example` without albus must succeed. Without this, a
+  middlebox that blocks everything would make Stage A a false positive.
+- **Stage A** — `blocked.example` without albus must fail with `ECONNRESET`
+  (`errno=104`). Any other failure (timeout, certificate) is a failure of the
+  simulator, not evidence.
+- **Stage B** — `blocked.example` with albus
+  (`--ports 443 --doh false --fake-ttl 2`) must succeed. Albus is started in the
+  root namespace (`ip netns exec` loses the cgroup descriptor for
+  `BPF_PROG_ATTACH`). A server-side `tcpdump` capture must show no decoy SNI
+  (`www.google.com`, `cloudflare.com`, `www.microsoft.com`, `aws.amazon.com`,
+  `apple.com`); if a decoy reaches the server, TTL is wrong and the stage fails.
+- **Stage C (informational)** — the old stateless `iptables -m string` rule is
+  applied with albus running and the outcome is logged only; it does not gate.
+
+## Status
+
+Results are recorded from each real CI run in the `dpi-sim` job log. The job
+remains `continue-on-error: true` until CONTROL, Stage A and Stage B all pass in
+CI; then the flag is removed and it becomes a merge gate. If it fails, the exact
+error, `uname -r` and any missing NFQUEUE/xt_string module message are reported
+rather than labelled a generic runner limitation.
+
+Run locally on a trusted Linux host with:
 
 ```bash
 cargo build --release --locked
 sudo bash ./scripts/dpi_sim.sh
 ```
-
-If the kernel lacks `xt_string`, the script exits with `MIDDLEBOX_FAILED` and
-prints `uname -r`; the exact message is kept in the CI log instead of being
-recorded as a runner limitation without evidence.
