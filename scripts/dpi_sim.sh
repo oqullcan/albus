@@ -87,6 +87,12 @@ probe() {
     -connect 10.10.3.2:443 -servername "$name" -brief </dev/null 2>&1
 }
 
+show_middlebox_log() {
+  echo "--- middlebox log ---"
+  tail -n 20 /tmp/albus-dpi-middlebox.log 2>/dev/null || true
+  echo "--- end middlebox log ---"
+}
+
 start_capture() {
   ip netns exec "$S" tcpdump -nn -A -s 0 -w "$PCAP" tcp port 443 >/dev/null 2>&1 &
   TCPDUMP_PID=$!
@@ -99,23 +105,23 @@ decoy_reached_server() {
 }
 
 echo "=== CONTROL: allowed.example without albus (expect success) ==="
-out=$(probe allowed.example); rc=$?; printf '%s\n' "$out"
+out=$(probe allowed.example); rc=$?; printf '%s\n' "$out"; show_middlebox_log
 if [ "$rc" -ne 0 ]; then echo "CONTROL_FAIL: middlebox blocks everything"; exit 4; fi
 echo "CONTROL_PASS"
 
 echo "=== STAGE A: blocked.example without albus (expect RST) ==="
-out=$(probe blocked.example); rc=$?; printf '%s\n' "$out"
+out=$(probe blocked.example); rc=$?; printf '%s\n' "$out"; show_middlebox_log
 if [ "$rc" -eq 0 ] || ! printf '%s\n' "$out" | grep -Eq 'errno=104|ECONNRESET|Connection reset by peer'; then
   echo "STAGE_A_FAIL: RST not proven (rc=$rc)"; exit 5
 fi
 echo "STAGE_A_PASS"
 
 echo "=== STAGE B: blocked.example with albus (expect success) ==="
-"$BIN" run --ports 443 --doh false --fake-ttl 2 >/tmp/albus-dpi-engine.log 2>&1 &
+"$BIN" run --ports 443 --doh false --fake-ttl 2 --verbose >/tmp/albus-dpi-engine.log 2>&1 &
 ENGINE_PID=$!
 sleep 5
 start_capture
-out=$(probe blocked.example); rc=$?; printf '%s\n' "$out"
+out=$(probe blocked.example); rc=$?; printf '%s\n' "$out"; show_middlebox_log
 [ -n "$TCPDUMP_PID" ] && kill "$TCPDUMP_PID" 2>/dev/null || true
 TCPDUMP_PID=""
 if decoy_reached_server; then
