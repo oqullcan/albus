@@ -85,10 +85,14 @@ def main() -> None:
         key = (ip.src, tcp.sport, ip.dst, tcp.dport)
         state = flows.get(key)
         if state == "blocked":
-            print(f"DROP flow={key} (already blocked)", flush=True)
+            print(f"DROP flow={key} seq={tcp.seq} (already blocked)", flush=True)
             packet.drop()
             return
         if state == "allowed":
+            print(
+                f"ALLOW-EXISTING flow={key} seq={tcp.seq} payload={len(bytes(ip[Raw].load))}",
+                flush=True,
+            )
             packet.accept()
             return
         sni = sni_from_payload(bytes(ip[Raw].load))
@@ -105,11 +109,11 @@ def main() -> None:
                 )
             )
             send(rst, verbose=False)
-            print(f"RESET flow={key} sni={sni!r}", flush=True)
+            print(f"RESET flow={key} seq={tcp.seq} sni={sni!r}", flush=True)
             packet.drop()
             return
         flows[key] = "allowed"
-        print(f"ALLOW flow={key} sni={sni!r}", flush=True)
+        print(f"ALLOW flow={key} seq={tcp.seq} sni={sni!r}", flush=True)
         packet.accept()
 
     queue = NetfilterQueue()
