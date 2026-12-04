@@ -33,8 +33,22 @@ Post-handshake introspection is not available through the reqwest client, so
 production-client enforcement is offer-side plus `apply_ech` status. The
 separate raw TLS probe uses rustls directly and now records the actually
 negotiated key-exchange group and ECH status; `pq-policy require` counts the
-probe as successful only when that group is a PQ or PQ/T hybrid group. Live
-negotiation against a production upstream has not been tested.
+probe as successful only when that group is a PQ or PQ/T hybrid group.
+
+## Live PQ-only handshake results
+
+Measured from WSL on 2026-12-05 with
+`openssl s_client -groups X25519MLKEM768 -brief` against the preset DoH hosts:
+
+- `cloudflare-dns.com:443` — TLS 1.3, `X25519MLKEM768` negotiated.
+- `dns.quad9.net:443` — `SSL alert handshake failure` (alert 40); no PQ-only
+  handshake.
+- `dns.mullvad.net:443` — `SSL alert handshake failure` (alert 40); no PQ-only
+  handshake.
+
+The default upstream is Quad9, so the default `pq-policy require` cannot be
+expected to resolve through that preset on hosts where this measurement holds.
+These are direct TLS measurements, not a full DoH query run through albus.
 
 ## Usage
 
@@ -43,5 +57,5 @@ albus run --pq-policy require --ech-policy require
 ```
 
 `albus status`/the `albus run` summary show the effective policy on the
-`crypto` row. Live negotiation against a production upstream was not tested;
-behaviour is pinned by unit tests in `src/dns/doh.rs`.
+`crypto` row. Per-upstream live handshake results are recorded above; a full
+DoH query through albus against a production upstream was not run.
