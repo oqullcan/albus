@@ -128,7 +128,7 @@ fi
 echo "STAGE_A_PASS"
 
 echo "=== STAGE B: blocked.example with albus (expect success) ==="
-"$BIN" run --ports 443 --doh false --fake-ttl 2 --auto-ttl false --verbose true >/tmp/albus-dpi-engine.log 2>&1 &
+"$BIN" run --ports 443 --doh false --fake-ttl 2 --auto-ttl false --mss 1460 --verbose true >/tmp/albus-dpi-engine.log 2>&1 &
 ENGINE_PID=$!
 sleep 5
 start_capture
