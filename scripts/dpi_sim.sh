@@ -21,11 +21,9 @@ PCAP=/tmp/albus-dpi-server.pcap
 ENGINE_PID=""
 MIDDLEBOX_PID=""
 SERVER_PID=""
-ROOT_SERVER_PID=""
 TCPDUMP_PID=""
 
 cleanup() {
-  [ -n "$ROOT_SERVER_PID" ] && kill "$ROOT_SERVER_PID" 2>/dev/null || true
   [ -n "$ENGINE_PID" ] && kill "$ENGINE_PID" 2>/dev/null || true
   [ -n "$MIDDLEBOX_PID" ] && kill "$MIDDLEBOX_PID" 2>/dev/null || true
   [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null || true
@@ -119,19 +117,13 @@ fi
 echo "STAGE_A_PASS"
 
 echo "=== STAGE B: blocked.example with albus (expect success) ==="
-"$BIN" run --ports 443 --doh false --fake-ttl 2 --verbose true >/tmp/albus-dpi-engine.log 2>&1 &
+# The raw decoy must be injected from the same netns as the client's veth;
+# mount cgroup2 there so the engine can still attach sock_ops.
+ip netns exec "$C" sh -c 'mount -t cgroup2 none /sys/fs/cgroup 2>/dev/null || true'
+echo "--- client cgroup mount: $(ip netns exec "$C" sh -c 'ls /sys/fs/cgroup 2>&1 | head -5' | tr '\n' ' ') ---"
+ip netns exec "$C" "$BIN" run --ports 443 --doh false --fake-ttl 2 --auto-ttl false --verbose true >/tmp/albus-dpi-engine.log 2>&1 &
 ENGINE_PID=$!
 sleep 5
-echo "--- cgroup root: $(cat /proc/self/cgroup) ---"
-echo "--- cgroup client: $(ip netns exec "$C" cat /proc/self/cgroup) ---"
-echo "--- client cgroup mount: $(ip netns exec "$C" sh -c 'ls /sys/fs/cgroup 2>&1 | head -5' | tr '\n' ' ') ---"
-openssl s_server -accept 443 -cert "$CERT_DIR/cert.pem" -key "$CERT_DIR/key.pem" -quiet >/tmp/albus-dpi-root-server.log 2>&1 &
-ROOT_SERVER_PID=$!
-sleep 1
-echo "--- root-netns probe (expect injection log) ---"
-timeout 8s openssl s_client -connect 127.0.0.1:443 -servername blocked.example -brief </dev/null 2>&1 || true
-kill "$ROOT_SERVER_PID" 2>/dev/null || true
-ROOT_SERVER_PID=""
 start_capture
 out=$(probe blocked.example); rc=$?; printf '%s\n' "$out"; show_middlebox_log
 [ -n "$TCPDUMP_PID" ] && kill "$TCPDUMP_PID" 2>/dev/null || true
