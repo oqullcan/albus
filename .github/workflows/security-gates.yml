@@ -155,7 +155,6 @@ jobs:
   # End-to-end DPI simulation in network namespaces. Hosted runner support for
   # netns, xt_string and the TTL trick is not guaranteed, so this is advisory.
   dpi-sim:
-    continue-on-error: true
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2

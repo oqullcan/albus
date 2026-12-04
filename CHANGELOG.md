@@ -66,9 +66,11 @@
 - Regression tests proved and fixed a PQ-policy reset during ECH upgrade and an
   ECH-require bypass for empty server names; docs now state the bootstrap limit
   of `require` (initial ECH config fetch/pre-upgrade queries are not covered).
-- Parser mutation tests remain in CI. The DPI simulator was rewritten with a
-  stateful first-payload middlebox, a four-namespace topology and server-side
-  decoy detection; `continue-on-error` stays until CONTROL/A/B pass in CI.
+- Parser mutation tests remain in CI. The DPI simulator now uses a stateful
+  first-payload middlebox, a root-netns client/engine topology, server-side SNI
+  evidence and a DPI-decision Stage B; CONTROL/A/B/C pass in CI and
+  `continue-on-error` was removed. End-to-end TLS through the injected decoy is
+  not proven in hosted CI.
 - `scripts/verify-systemd-hardening.sh` now runs a baseline first and only
   reports a directive as suspect when disabling it changes FAIL to PASS.
 
