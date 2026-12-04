@@ -1,6 +1,7 @@
 # Crypto policy limits
 
-`--pq-policy` and `--ech-policy` accept `off`, `prefer` (default) and `require`.
+`--pq-policy` and `--ech-policy` accept `off`, `prefer` and `require`. The
+default is `require` for PQ and `prefer` for ECH.
 
 - `pq-policy require` builds DoH TLS clients that offer only non-classical
   key-exchange groups, so there is no classical-only fallback. This includes

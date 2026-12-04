@@ -66,7 +66,8 @@ per-directive systemd checks are in
 `--verbose` restores the raw timestamped logs. Crypto policy is configurable:
 `--pq-policy require` offers only post-quantum key exchange and refuses a
 classical downgrade; `--ech-policy require` refuses an upstream with no ECH
-config instead of sending plaintext SNI. Both default to `prefer`. `require`
+config instead of sending plaintext SNI. `pq-policy` defaults to `require`
+(hardened default); `ech-policy` defaults to `prefer`. `require`
 does not cover the initial ECH config fetch or queries before the ECH upgrade
 completes — see [docs/crypto-policy.md](docs/crypto-policy.md).
 

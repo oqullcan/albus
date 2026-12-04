@@ -319,7 +319,7 @@ impl Default for Config {
             block_ipv6: true,
             dnssec: true,
             pqc: true,
-            pq_policy: CryptoPolicy::Prefer,
+            pq_policy: CryptoPolicy::Require,
             ech_policy: CryptoPolicy::Prefer,
             ram_only: false,
             verbose: false,
@@ -1505,10 +1505,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn crypto_policies_default_to_prefer() {
+    fn crypto_policy_defaults_are_hardened_pq_and_prefer_ech() {
         let cfg = Config::default();
-        assert_eq!(cfg.pq_policy, CryptoPolicy::Prefer);
+        assert_eq!(cfg.pq_policy, CryptoPolicy::Require);
         assert_eq!(cfg.ech_policy, CryptoPolicy::Prefer);
+    }
+
+    #[test]
+    fn default_pq_policy_is_require_and_valid() {
+        let cfg = Config::default();
+        assert_eq!(cfg.pq_policy, CryptoPolicy::Require);
+        assert!(cfg.validate().is_ok(), "hardened default must be valid");
     }
 
     #[test]
