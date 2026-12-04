@@ -59,8 +59,10 @@
   (TLS completed, server saw `allowed.example`) and Stage A (RST, no TLS, no
   server delivery) pass. Stage B currently **fails**: the decoy is classified
   at `r1`, but the real `blocked.example` ClientHello does not reach the server
-  and TLS does not complete (CI run `47440120148`). This may indicate a real
-  injection/sequence problem; details in `docs/dpi-simulation.md`.
+  and TLS does not complete (CI runs `47440120148`, `47441461619`). Sequence
+  logging shows the decoy and real ClientHello share TCP seq `1383877441`,
+  pointing to a real injection/sequence problem; details in
+  `docs/dpi-simulation.md`.
 - End-to-end DPI evasion against a real middlebox: **not tested**. End-to-end
   TLS completion through the injected decoy: **not proven**.
 - Added `CryptoPolicy` (`off`/`prefer`/`require`) for PQ and ECH with CLI flags

@@ -41,13 +41,22 @@ evidence.
   decoy was classified `ALLOW` at `r1`; neither the decoy nor the real
   ClientHello appears at the server.
 
+- CI run `47441461619`, after adding TCP sequence logging in the middlebox:
+  the decoy was `ALLOW flow=(..., 40746, ...) seq=1383877441
+  sni=b'www.google.com'`; the next packet on the same flow was
+  `ALLOW-EXISTING ... seq=1383877441 payload=1448` — the real ClientHello
+  arrived with the **same sequence number** as the decoy. It was accepted by
+  `r1`, yet `blocked.example` still did not appear in the server log and TLS
+  did not complete.
+
 The earlier explanation that hosted runners "stall the handshake" was wrong:
 the Python listener never spoke TLS. With a real TLS server, CONTROL completes,
 so the remaining Stage B failure is not explained by the server or by a generic
-runner limitation. It may indicate a real problem with albus's injected decoy
-(TTL or TCP sequence interaction). This is **not** reported as a passing
-evasion test; it needs investigation on a host where the packet flow can be
-captured reliably.
+runner limitation. The measured sequence collision is consistent with a real
+bug in albus's decoy construction (TTL or TCP sequence interaction), not with a
+simulator-only artifact. This is **not** reported as a passing evasion test;
+it needs investigation on a host where the packet flow can be captured
+reliably.
 
 Run locally on a trusted Linux host with:
 
