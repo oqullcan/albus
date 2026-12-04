@@ -22,8 +22,10 @@ ENGINE_PID=""
 MIDDLEBOX_PID=""
 SERVER_PID=""
 TCPDUMP_PID=""
+CLIENT_DUMP_PID=""
 
 cleanup() {
+  [ -n "$CLIENT_DUMP_PID" ] && kill "$CLIENT_DUMP_PID" 2>/dev/null || true
   [ -n "$ENGINE_PID" ] && kill "$ENGINE_PID" 2>/dev/null || true
   [ -n "$MIDDLEBOX_PID" ] && kill "$MIDDLEBOX_PID" 2>/dev/null || true
   [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null || true
@@ -131,7 +133,13 @@ echo "=== STAGE B: blocked.example with albus (expect success) ==="
 ENGINE_PID=$!
 sleep 5
 start_capture
-out=$(probe blocked.example); rc=$?; printf '%s\n' "$out"; show_middlebox_log
+ip netns exec "$R1" tcpdump -nn -A -s 0 -w /tmp/albus-dpi-client-side.pcap -i r1-c tcp port 443 >/dev/null 2>&1 &
+CLIENT_DUMP_PID=$!
+out=$(probe blocked.example); rc=$?; printf '%s\n' "$out"; echo "STAGE_B probe rc=$rc"; show_middlebox_log
+[ -n "$CLIENT_DUMP_PID" ] && kill "$CLIENT_DUMP_PID" 2>/dev/null || true
+echo "--- packets seen by r1 on client link ---"
+ip netns exec "$R1" tcpdump -nn -r /tmp/albus-dpi-client-side.pcap 2>/dev/null | tail -n 25 || true
+echo "--- end client link ---"
 [ -n "$TCPDUMP_PID" ] && kill "$TCPDUMP_PID" 2>/dev/null || true
 TCPDUMP_PID=""
 if decoy_reached_server; then
