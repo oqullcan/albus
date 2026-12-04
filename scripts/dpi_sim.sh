@@ -31,7 +31,7 @@ cleanup() {
   [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null || true
   [ -n "$TCPDUMP_PID" ] && kill "$TCPDUMP_PID" 2>/dev/null || true
   "$BIN" cleanup >/dev/null 2>&1 || true
-  ip link del root-r1 2>/dev/null || true
+  ip link del root-c 2>/dev/null || true
   for ns in "$C" "$R1" "$R2" "$S"; do ip netns del "$ns" 2>/dev/null || true; done
   rm -rf "$CERT_DIR" "$PCAP"
 }
@@ -69,13 +69,15 @@ ip -n "$R2" route add 10.10.1.0/24 via 10.10.2.1
 ip -n "$S" route add default via 10.10.3.1
 
 # The engine must attach sock_ops from the root netns (the client netns has no
-# cgroup2 mount), so give its raw socket a path into the r1 middlebox.
-ip link add root-r1 type veth peer name r1-root
-ip link set r1-root netns "$R1"
-ip addr add 10.10.0.1/24 dev root-r1; ip link set root-r1 up
-ip -n "$R1" addr add 10.10.0.2/24 dev r1-root; ip -n "$R1" link set r1-root up
-ip route add 10.10.3.0/24 via 10.10.0.2
-ip netns exec "$R1" sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null
+# cgroup2 mount). Route its injected decoy through the client netns so the
+# middlebox sees the same 4-tuple on the same r1-c link as the real connection.
+ip link add root-c type veth peer name c-root
+ip link set c-root netns "$C"
+ip addr add 10.10.4.1/24 dev root-c; ip link set root-c up
+ip -n "$C" addr add 10.10.4.2/24 dev c-root; ip -n "$C" link set c-root up
+ip route add 10.10.3.0/24 via 10.10.4.2
+ip netns exec "$C" sysctl -w net.ipv4.ip_forward=1 >/dev/null
+ip netns exec "$C" sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null
 
 modprobe nfnetlink_queue 2>/dev/null || true
 ip netns exec "$R1" iptables -I FORWARD -p tcp --dport 443 -j NFQUEUE --queue-num 0 || {
