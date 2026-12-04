@@ -81,9 +81,10 @@ MIDDLEBOX_PID=$!
 sleep 2
 cat "$MIDDLEBOX_LOG"
 
-# The server logs the raw ClientHello bytes it receives. tcpdump captures come
-# back empty on hosted runners, so this log is the server-side evidence.
-ip netns exec "$S" python3 "$ROOT/scripts/dpi_server.py" 443 >"$SERVER_LOG" 2>&1 &
+# A real TLS server: -msg dumps the ClientHello as hex, which is decoded by
+# server_saw below. tcpdump captures come back empty on hosted runners.
+ip netns exec "$S" openssl s_server -accept 443 \
+  -cert "$CERT_DIR/cert.pem" -key "$CERT_DIR/key.pem" -msg -www >"$SERVER_LOG" 2>&1 &
 SERVER_PID=$!
 sleep 2
 cat "$SERVER_LOG"
@@ -93,7 +94,15 @@ probe() {
     -connect 10.10.3.2:443 -servername "$1" -brief </dev/null 2>&1
 }
 
-server_saw() { grep -Fq "$1" "$SERVER_LOG"; }
+# The SNI appears as hex bytes in the -msg ClientHello dump.
+server_saw() {
+  local hex
+  hex=$(printf '%s' "$1" | od -An -tx1 | tr -d ' \n')
+  tr -d ' \n' <"$SERVER_LOG" | grep -Fq "$hex"
+}
+tls_completed() {
+  printf '%s\n' "$1" | grep -Eq 'CONNECTION ESTABLISHED|Ciphersuite'
+}
 any_decoy_at_server() {
   local sni
   for sni in "${DECOY_SNIS[@]}"; do server_saw "$sni" && return 0; done
@@ -105,18 +114,22 @@ show_middlebox_log() {
 
 echo "=== CONTROL: allowed.example without albus (expect server to see it) ==="
 out=$(probe allowed.example); printf '%s\n' "$out"
+tls_completed "$out" || { echo "CONTROL_FAIL: TLS did not complete"; exit 4; }
 server_saw allowed.example || { echo "CONTROL_FAIL: allowed SNI never reached server"; exit 4; }
-echo "CONTROL_PASS"
+echo "CONTROL_PASS: TLS completed, server saw allowed.example"
 
 echo "=== STAGE A: blocked.example without albus (expect RST, no server delivery) ==="
 out=$(probe blocked.example); printf '%s\n' "$out"
 if ! printf '%s\n' "$out" | grep -Eq 'errno=104|ECONNRESET|Connection reset by peer'; then
   echo "STAGE_A_FAIL: RST not proven"; exit 5
 fi
+if tls_completed "$out"; then
+  echo "STAGE_A_FAIL: TLS completed despite DPI reset"; exit 5
+fi
 if server_saw blocked.example; then
   echo "STAGE_A_FAIL: blocked SNI reached server despite RST"; exit 5
 fi
-echo "STAGE_A_PASS"
+echo "STAGE_A_PASS: RST, no TLS, server did not see blocked.example"
 
 echo "=== STAGE B: blocked.example with albus (expect real SNI at server, decoy dropped) ==="
 "$BIN" run --ports 443 --doh false --fake-ttl 2 --auto-ttl false --mss 1460 --verbose true >"$ENGINE_LOG" 2>&1 &
@@ -137,7 +150,17 @@ if any_decoy_at_server; then
   echo "STAGE_B_FAIL: decoy ClientHello reached the server (bad TTL)"; exit 7
 fi
 if ! server_saw blocked.example; then
-  echo "STAGE_B_FAIL: real ClientHello did not reach the server"; cat "$ENGINE_LOG"; exit 8
+  echo "STAGE_B_FAIL: real ClientHello did not reach the server"
+  echo "--- engine log ---"; cat "$ENGINE_LOG"
+  echo "--- server -msg log ---"; tail -n 40 "$SERVER_LOG"
+  echo "--- middlebox log ---"; cat "$MIDDLEBOX_LOG"
+  exit 8
+fi
+if ! tls_completed "$out"; then
+  echo "STAGE_B_FAIL: TLS did not complete despite real SNI reaching server"
+  echo "--- engine log ---"; cat "$ENGINE_LOG"
+  echo "--- client output above; middlebox decisions above ---"
+  exit 11
 fi
 if tail -n "+$((before + 1))" "$MIDDLEBOX_LOG" | grep -q 'RESET flow'; then
   echo "STAGE_B_FAIL: real flow was reset at r1"; exit 9
@@ -145,10 +168,7 @@ fi
 if printf '%s\n' "$out" | grep -Eq 'errno=104|ECONNRESET|Connection reset by peer'; then
   echo "STAGE_B_FAIL: client saw a reset"; exit 10
 fi
-# End-to-end TLS completion through the injected decoy is not asserted here:
-# hosted runners stall the client handshake after r1 has allowed the flow. The
-# proven invariant is the DPI decision plus decoy suppression at the server.
-echo "STAGE_B_PASS: r1 saw decoy, did not reset the real flow, decoy did not reach server"
+echo "STAGE_B_PASS: TLS completed, server saw blocked.example, decoy suppressed"
 
 echo "=== STAGE C (informational): stateless iptables string rule ==="
 ip netns exec "$R1" iptables -I FORWARD -p tcp --dport 443 \
