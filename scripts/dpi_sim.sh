@@ -21,8 +21,10 @@ ENGINE_PID=""
 MIDDLEBOX_PID=""
 SERVER_PID=""
 TCPDUMP_PID=""
+CLI_DUMP_PID=""
 
 cleanup() {
+  [ -n "$CLI_DUMP_PID" ] && kill "$CLI_DUMP_PID" 2>/dev/null || true
   [ -n "$ENGINE_PID" ] && kill "$ENGINE_PID" 2>/dev/null || true
   [ -n "$MIDDLEBOX_PID" ] && kill "$MIDDLEBOX_PID" 2>/dev/null || true
   [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null || true
@@ -30,7 +32,7 @@ cleanup() {
   "$BIN" cleanup >/dev/null 2>&1 || true
   ip link del cli-r1 2>/dev/null || true
   for ns in "$R1" "$R2" "$S"; do ip netns del "$ns" 2>/dev/null || true; done
-  rm -rf "$CERT_DIR" "$PCAP" /tmp/albus-dpi-middlebox.log /tmp/albus-dpi-engine.log
+  rm -rf "$CERT_DIR" "$PCAP" /tmp/albus-dpi-cli-side.pcap /tmp/albus-dpi-middlebox.log /tmp/albus-dpi-engine.log
 }
 trap cleanup EXIT
 
@@ -130,7 +132,14 @@ echo "=== STAGE B: blocked.example with albus (expect success) ==="
 ENGINE_PID=$!
 sleep 5
 start_capture
+echo "--- root route: $(ip route get 10.10.3.2 2>&1) ---"
+echo "--- root iptables OUTPUT/FORWARD ---"; iptables -S OUTPUT 2>/dev/null; iptables -S FORWARD 2>/dev/null
+tcpdump -nn -A -s 0 -w /tmp/albus-dpi-cli-side.pcap -i cli-r1 tcp port 443 >/dev/null 2>&1 &
+CLI_DUMP_PID=$!
 out=$(probe blocked.example); rc=$?; printf '%s\n' "$out"; echo "STAGE_B probe rc=$rc"; show_middlebox_log
+[ -n "$CLI_DUMP_PID" ] && kill "$CLI_DUMP_PID" 2>/dev/null || true
+echo "--- cli-r1 packets ---"; tcpdump -nn -r /tmp/albus-dpi-cli-side.pcap 2>/dev/null | tail -n 30 || true
+echo "--- end cli-r1 ---"
 [ -n "$TCPDUMP_PID" ] && kill "$TCPDUMP_PID" 2>/dev/null || true
 TCPDUMP_PID=""
 if decoy_reached_server; then
