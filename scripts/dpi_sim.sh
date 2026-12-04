@@ -29,6 +29,7 @@ cleanup() {
   [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null || true
   [ -n "$TCPDUMP_PID" ] && kill "$TCPDUMP_PID" 2>/dev/null || true
   "$BIN" cleanup >/dev/null 2>&1 || true
+  ip link del root-r1 2>/dev/null || true
   for ns in "$C" "$R1" "$R2" "$S"; do ip netns del "$ns" 2>/dev/null || true; done
   rm -rf "$CERT_DIR" "$PCAP"
 }
@@ -64,6 +65,15 @@ ip -n "$C" route add default via 10.10.1.2
 ip -n "$R1" route add 10.10.3.0/24 via 10.10.2.2
 ip -n "$R2" route add 10.10.1.0/24 via 10.10.2.1
 ip -n "$S" route add default via 10.10.3.1
+
+# The engine must attach sock_ops from the root netns (the client netns has no
+# cgroup2 mount), so give its raw socket a path into the r1 middlebox.
+ip link add root-r1 type veth peer name r1-root
+ip link set r1-root netns "$R1"
+ip addr add 10.10.0.1/24 dev root-r1; ip link set root-r1 up
+ip -n "$R1" addr add 10.10.0.2/24 dev r1-root; ip -n "$R1" link set r1-root up
+ip route add 10.10.3.0/24 via 10.10.0.2
+ip netns exec "$R1" sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null
 
 modprobe nfnetlink_queue 2>/dev/null || true
 ip netns exec "$R1" iptables -I FORWARD -p tcp --dport 443 -j NFQUEUE --queue-num 0 || {
@@ -117,11 +127,7 @@ fi
 echo "STAGE_A_PASS"
 
 echo "=== STAGE B: blocked.example with albus (expect success) ==="
-# The raw decoy must be injected from the same netns as the client's veth;
-# mount cgroup2 there so the engine can still attach sock_ops.
-ip netns exec "$C" sh -c 'mount -t cgroup2 none /sys/fs/cgroup 2>/dev/null || true'
-echo "--- client cgroup mount: $(ip netns exec "$C" sh -c 'ls /sys/fs/cgroup 2>&1 | head -5' | tr '\n' ' ') ---"
-ip netns exec "$C" "$BIN" run --ports 443 --doh false --fake-ttl 2 --auto-ttl false --verbose true >/tmp/albus-dpi-engine.log 2>&1 &
+"$BIN" run --ports 443 --doh false --fake-ttl 2 --auto-ttl false --verbose true >/tmp/albus-dpi-engine.log 2>&1 &
 ENGINE_PID=$!
 sleep 5
 start_capture
