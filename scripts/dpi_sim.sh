@@ -18,6 +18,7 @@ S=albus_sim_server
 SERVER_LOG=/tmp/albus-dpi-server.log
 MIDDLEBOX_LOG=/tmp/albus-dpi-middlebox.log
 ENGINE_LOG=/tmp/albus-dpi-engine.log
+CERT_DIR=$(mktemp -d)
 DECOY_SNIS=(www.google.com cloudflare.com www.microsoft.com aws.amazon.com apple.com)
 ENGINE_PID=""
 MIDDLEBOX_PID=""
@@ -30,6 +31,7 @@ cleanup() {
   "$BIN" cleanup >/dev/null 2>&1 || true
   ip link del cli-r1 2>/dev/null || true
   for ns in "$R1" "$R2" "$S"; do ip netns del "$ns" 2>/dev/null || true; done
+  rm -rf "$CERT_DIR"
   rm -f "$SERVER_LOG" "$MIDDLEBOX_LOG" "$ENGINE_LOG"
 }
 trap cleanup EXIT
@@ -83,6 +85,8 @@ cat "$MIDDLEBOX_LOG"
 
 # A real TLS server: -msg dumps the ClientHello as hex, which is decoded by
 # server_saw below. tcpdump captures come back empty on hosted runners.
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+  -subj '/CN=albus-dpi-sim' -keyout "$CERT_DIR/key.pem" -out "$CERT_DIR/cert.pem" >/dev/null 2>&1
 ip netns exec "$S" openssl s_server -accept 443 \
   -cert "$CERT_DIR/cert.pem" -key "$CERT_DIR/key.pem" -msg -www >"$SERVER_LOG" 2>&1 &
 SERVER_PID=$!
