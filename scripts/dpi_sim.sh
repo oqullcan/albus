@@ -69,6 +69,12 @@ ip -n "$R2" route add 10.10.1.0/24 via 10.10.2.1
 ip -n "$S" route add default via 10.10.3.1
 
 modprobe nfnetlink_queue 2>/dev/null || true
+# Conntrack would treat the injected decoy and the real ClientHello (same tuple
+# and sequence) as one flow and stall the connection; NFQUEUE does not need it.
+for ns in "$R1" "$R2"; do
+  ip netns exec "$ns" iptables -t raw -I PREROUTING -p tcp --dport 443 -j NOTRACK
+  ip netns exec "$ns" iptables -t raw -I PREROUTING -p tcp --sport 443 -j NOTRACK
+done
 ip netns exec "$R1" iptables -I FORWARD -p tcp --dport 443 -j NFQUEUE --queue-num 0 || {
   echo "NFQUEUE_FAILED kernel=$(uname -r)"; exit 3
 }
