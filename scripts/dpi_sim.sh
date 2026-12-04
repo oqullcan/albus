@@ -15,31 +15,28 @@ BIN="$ROOT/target/release/albus"
 R1=albus_sim_r1
 R2=albus_sim_r2
 S=albus_sim_server
-CERT_DIR=$(mktemp -d)
-PCAP=/tmp/albus-dpi-server.pcap
+SERVER_LOG=/tmp/albus-dpi-server.log
+MIDDLEBOX_LOG=/tmp/albus-dpi-middlebox.log
+ENGINE_LOG=/tmp/albus-dpi-engine.log
+DECOY_SNIS=(www.google.com cloudflare.com www.microsoft.com aws.amazon.com apple.com)
 ENGINE_PID=""
 MIDDLEBOX_PID=""
 SERVER_PID=""
-TCPDUMP_PID=""
-CLI_DUMP_PID=""
 
 cleanup() {
-  [ -n "$CLI_DUMP_PID" ] && kill "$CLI_DUMP_PID" 2>/dev/null || true
   [ -n "$ENGINE_PID" ] && kill "$ENGINE_PID" 2>/dev/null || true
   [ -n "$MIDDLEBOX_PID" ] && kill "$MIDDLEBOX_PID" 2>/dev/null || true
   [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null || true
-  [ -n "$TCPDUMP_PID" ] && kill "$TCPDUMP_PID" 2>/dev/null || true
   "$BIN" cleanup >/dev/null 2>&1 || true
   ip link del cli-r1 2>/dev/null || true
   for ns in "$R1" "$R2" "$S"; do ip netns del "$ns" 2>/dev/null || true; done
-  rm -rf "$CERT_DIR" "$PCAP" /tmp/albus-dpi-cli-side.pcap /tmp/albus-dpi-middlebox.log /tmp/albus-dpi-engine.log
+  rm -f "$SERVER_LOG" "$MIDDLEBOX_LOG" "$ENGINE_LOG"
 }
 trap cleanup EXIT
 
 command -v ip >/dev/null || { echo "iproute2 missing"; exit 2; }
 command -v iptables >/dev/null || { echo "iptables missing"; exit 2; }
 command -v openssl >/dev/null || { echo "openssl missing"; exit 2; }
-command -v tcpdump >/dev/null || { echo "tcpdump missing"; exit 2; }
 command -v python3 >/dev/null || { echo "python3 missing"; exit 2; }
 python3 -c 'from netfilterqueue import NetfilterQueue; import scapy.all' 2>&1 || {
   echo "MISSING_DEPENDENCY: python import failed (see line above)"
@@ -47,9 +44,8 @@ python3 -c 'from netfilterqueue import NetfilterQueue; import scapy.all' 2>&1 ||
 }
 [ -x "$BIN" ] || { echo "build target/release/albus first"; exit 2; }
 
-# The client and the engine both live in the root netns: sock_ops attaches to
-# the root cgroup there, and the raw decoy and the real ClientHello then share
-# the same interface and 4-tuple at r1.
+# The client and engine share the root netns so BPF sock_ops attaches to the
+# root cgroup and the raw decoy and real ClientHello share one interface/tuple.
 for ns in "$R1" "$R2" "$S"; do ip netns add "$ns"; done
 for ns in "$R1" "$R2" "$S"; do ip -n "$ns" link set lo up; done
 ip link add cli-r1 type veth peer name r1-cli
@@ -71,8 +67,8 @@ ip -n "$R2" route add 10.10.1.0/24 via 10.10.2.1
 ip -n "$S" route add default via 10.10.3.1
 
 modprobe nfnetlink_queue 2>/dev/null || true
-# Conntrack would treat the injected decoy and the real ClientHello (same tuple
-# and sequence) as one flow and stall the connection; NFQUEUE does not need it.
+# Conntrack would treat the decoy and the real ClientHello as one flow; the
+# middlebox classifies in FORWARD and does not need conntrack.
 for ns in "$R1" "$R2"; do
   ip netns exec "$ns" iptables -t raw -I PREROUTING -p tcp --dport 443 -j NOTRACK
   ip netns exec "$ns" iptables -t raw -I PREROUTING -p tcp --sport 443 -j NOTRACK
@@ -80,75 +76,73 @@ done
 ip netns exec "$R1" iptables -I FORWARD -p tcp --dport 443 -j NFQUEUE --queue-num 0 || {
   echo "NFQUEUE_FAILED kernel=$(uname -r)"; exit 3
 }
-ip netns exec "$R1" python3 "$ROOT/scripts/dpi_middlebox.py" --queue 0 >/tmp/albus-dpi-middlebox.log 2>&1 &
+ip netns exec "$R1" python3 "$ROOT/scripts/dpi_middlebox.py" --queue 0 >"$MIDDLEBOX_LOG" 2>&1 &
 MIDDLEBOX_PID=$!
 sleep 2
-cat /tmp/albus-dpi-middlebox.log
+cat "$MIDDLEBOX_LOG"
 
-openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
-  -subj '/CN=albus-dpi-sim' -keyout "$CERT_DIR/key.pem" -out "$CERT_DIR/cert.pem" >/dev/null 2>&1
-ip netns exec "$S" openssl s_server -accept 443 \
-  -cert "$CERT_DIR/cert.pem" -key "$CERT_DIR/key.pem" -quiet >/tmp/albus-dpi-server.log 2>&1 &
+# The server logs the raw ClientHello bytes it receives. tcpdump captures come
+# back empty on hosted runners, so this log is the server-side evidence.
+ip netns exec "$S" python3 "$ROOT/scripts/dpi_server.py" 443 >"$SERVER_LOG" 2>&1 &
 SERVER_PID=$!
 sleep 2
+cat "$SERVER_LOG"
 
 probe() {
-  local name=$1
-  timeout 12s openssl s_client \
-    -connect 10.10.3.2:443 -servername "$name" -brief </dev/null 2>&1
+  timeout 6s openssl s_client \
+    -connect 10.10.3.2:443 -servername "$1" -brief </dev/null 2>&1
 }
 
+server_saw() { grep -Fq "$1" "$SERVER_LOG"; }
+any_decoy_at_server() {
+  local sni
+  for sni in "${DECOY_SNIS[@]}"; do server_saw "$sni" && return 0; done
+  return 1
+}
 show_middlebox_log() {
-  echo "--- middlebox log ---"
-  tail -n 20 /tmp/albus-dpi-middlebox.log 2>/dev/null || true
-  echo "--- end middlebox log ---"
+  echo "--- middlebox log ---"; tail -n 20 "$MIDDLEBOX_LOG"; echo "--- end ---"
 }
 
-start_capture() {
-  ip netns exec "$S" tcpdump -nn -A -s 0 -w "$PCAP" tcp port 443 >/dev/null 2>&1 &
-  TCPDUMP_PID=$!
-}
-
-decoy_reached_server() {
-  [ -f "$PCAP" ] || return 1
-  ip netns exec "$S" tcpdump -nn -A -r "$PCAP" 2>/dev/null | grep -Eq \
-    'www\.google\.com|cloudflare\.com|www\.microsoft\.com|aws\.amazon\.com|apple\.com'
-}
-
-echo "=== CONTROL: allowed.example without albus (expect success) ==="
-out=$(probe allowed.example); rc=$?; printf '%s\n' "$out"
-if [ "$rc" -ne 0 ]; then echo "CONTROL_FAIL: middlebox blocks everything"; exit 4; fi
+echo "=== CONTROL: allowed.example without albus (expect server to see it) ==="
+out=$(probe allowed.example); printf '%s\n' "$out"
+server_saw allowed.example || { echo "CONTROL_FAIL: allowed SNI never reached server"; exit 4; }
 echo "CONTROL_PASS"
 
-echo "=== STAGE A: blocked.example without albus (expect RST) ==="
-out=$(probe blocked.example); rc=$?; printf '%s\n' "$out"
-if [ "$rc" -eq 0 ] || ! printf '%s\n' "$out" | grep -Eq 'errno=104|ECONNRESET|Connection reset by peer'; then
-  echo "STAGE_A_FAIL: RST not proven (rc=$rc)"; exit 5
+echo "=== STAGE A: blocked.example without albus (expect RST, no server delivery) ==="
+out=$(probe blocked.example); printf '%s\n' "$out"
+if ! printf '%s\n' "$out" | grep -Eq 'errno=104|ECONNRESET|Connection reset by peer'; then
+  echo "STAGE_A_FAIL: RST not proven"; exit 5
+fi
+if server_saw blocked.example; then
+  echo "STAGE_A_FAIL: blocked SNI reached server despite RST"; exit 5
 fi
 echo "STAGE_A_PASS"
 
-echo "=== STAGE B: blocked.example with albus (expect success) ==="
-"$BIN" run --ports 443 --doh false --fake-ttl 2 --auto-ttl false --mss 1460 --verbose true >/tmp/albus-dpi-engine.log 2>&1 &
+echo "=== STAGE B: blocked.example with albus (expect real SNI at server, decoy dropped) ==="
+"$BIN" run --ports 443 --doh false --fake-ttl 2 --auto-ttl false --mss 1460 --verbose true >"$ENGINE_LOG" 2>&1 &
 ENGINE_PID=$!
 sleep 5
-start_capture
-echo "--- root route: $(ip route get 10.10.3.2 2>&1) ---"
-echo "--- root iptables OUTPUT/FORWARD ---"; iptables -S OUTPUT 2>/dev/null; iptables -S FORWARD 2>/dev/null
-tcpdump -nn -A -s 0 -w /tmp/albus-dpi-cli-side.pcap -i cli-r1 tcp port 443 >/dev/null 2>&1 &
-CLI_DUMP_PID=$!
-out=$(probe blocked.example); rc=$?; printf '%s\n' "$out"; echo "STAGE_B probe rc=$rc"; show_middlebox_log
-[ -n "$CLI_DUMP_PID" ] && kill "$CLI_DUMP_PID" 2>/dev/null || true
-echo "--- cli-r1 packets ---"; tcpdump -nn -r /tmp/albus-dpi-cli-side.pcap 2>/dev/null | tail -n 30 || true
-echo "--- end cli-r1 ---"
-[ -n "$TCPDUMP_PID" ] && kill "$TCPDUMP_PID" 2>/dev/null || true
-TCPDUMP_PID=""
-if decoy_reached_server; then
-  echo "STAGE_B_FAIL: decoy ClientHello reached the server (bad TTL)"; exit 6
+before=$(wc -l <"$MIDDLEBOX_LOG")
+out=$(probe blocked.example); printf '%s\n' "$out"
+echo "--- middlebox decisions during Stage B ---"
+tail -n "+$((before + 1))" "$MIDDLEBOX_LOG"
+decoy_seen=false
+for sni in "${DECOY_SNIS[@]}"; do
+  if tail -n "+$((before + 1))" "$MIDDLEBOX_LOG" | grep -Fq "$sni"; then decoy_seen=true; break; fi
+done
+if [ "$decoy_seen" != true ]; then
+  echo "STAGE_B_FAIL: no benign decoy was classified by r1"; cat "$ENGINE_LOG"; exit 6
 fi
-if [ "$rc" -ne 0 ]; then
-  echo "STAGE_B_FAIL: client did not complete the handshake"; cat /tmp/albus-dpi-engine.log; exit 7
+if any_decoy_at_server; then
+  echo "STAGE_B_FAIL: decoy ClientHello reached the server (bad TTL)"; exit 7
 fi
-echo "STAGE_B_PASS: real ClientHello reached server, decoy did not"
+if ! server_saw blocked.example; then
+  echo "STAGE_B_FAIL: real ClientHello did not reach the server"; cat "$ENGINE_LOG"; exit 8
+fi
+if printf '%s\n' "$out" | grep -Eq 'errno=104|ECONNRESET|Connection reset by peer'; then
+  echo "STAGE_B_FAIL: real flow was reset at r1"; exit 9
+fi
+echo "STAGE_B_PASS: r1 saw decoy, real ClientHello reached server, decoy did not"
 
 echo "=== STAGE C (informational): stateless iptables string rule ==="
 ip netns exec "$R1" iptables -I FORWARD -p tcp --dport 443 \
