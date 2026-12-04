@@ -55,10 +55,14 @@
   a `-ErrorAction Stop` failure is not swallowed by the trailing `exit 0`.
 - Added `scripts/verify-systemd-hardening.sh` for per-directive verification on
   a real host. The script was written but **not executed** here.
-- Added a netns DPI simulator in the advisory `dpi-sim` CI job. Stage A (RST
-  without albus) passed; Stage B failed because the adjacent middlebox cannot
-  emulate the production TTL trick. Details in `docs/dpi-simulation.md`.
-- End-to-end DPI evasion against a real middlebox: **not tested**.
+- The netns DPI simulator is a merge gate. With a real TLS server, CONTROL
+  (TLS completed, server saw `allowed.example`) and Stage A (RST, no TLS, no
+  server delivery) pass. Stage B currently **fails**: the decoy is classified
+  at `r1`, but the real `blocked.example` ClientHello does not reach the server
+  and TLS does not complete (CI run `47440120148`). This may indicate a real
+  injection/sequence problem; details in `docs/dpi-simulation.md`.
+- End-to-end DPI evasion against a real middlebox: **not tested**. End-to-end
+  TLS completion through the injected decoy: **not proven**.
 - Added `CryptoPolicy` (`off`/`prefer`/`require`) for PQ and ECH with CLI flags
   (`--pq-policy`, `--ech-policy`) and fail-closed validation. `require` maps PQ
   to a PQ-only key-exchange offer and refuses an upstream without ECH config.

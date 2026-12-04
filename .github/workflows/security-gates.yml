@@ -152,8 +152,8 @@ jobs:
           dmesg | tail -50 || true
           exit 1
 
-  # End-to-end DPI simulation in network namespaces. Hosted runner support for
-  # netns, xt_string and the TTL trick is not guaranteed, so this is advisory.
+  # End-to-end DPI simulation in network namespaces. This is a merge gate:
+  # CONTROL and Stage A/B assert TLS completion and server-side SNI evidence.
   dpi-sim:
     runs-on: ubuntu-latest
     steps:
@@ -168,18 +168,6 @@ jobs:
         run: |
           sudo apt-get update && sudo apt-get install -y clang llvm linux-headers-generic linux-libc-dev iproute2 iptables openssl tcpdump python3 python3-pip libnfnetlink-dev libnetfilter-queue-dev
           sudo pip3 install --break-system-packages netfilterqueue scapy
-
-      - name: Diagnose Python interpreter used by the simulator
-        shell: bash
-        run: |
-          echo "runner python3: $(command -v python3) ($(python3 --version 2>&1))"
-          echo "runner pip3: $(command -v pip3) ($(pip3 --version 2>&1))"
-          echo "sudo python3: $(sudo command -v python3) ($(sudo python3 --version 2>&1))"
-          echo "sudo pip3: $(sudo command -v pip3) ($(sudo pip3 --version 2>&1))"
-          echo "netfilterqueue location: $(sudo pip3 show netfilterqueue | grep -i '^Location:' || true)"
-          echo "sudo python3 sys.executable: $(sudo python3 -c 'import sys; print(sys.executable); print(sys.path)' 2>&1)"
-          echo "import as simulator does:"
-          sudo python3 -c 'from netfilterqueue import NetfilterQueue; import scapy.all; print("IMPORT_OK", NetfilterQueue.__module__)'
 
       - name: Run DPI simulator
         shell: bash
