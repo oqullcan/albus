@@ -251,7 +251,7 @@ pub struct Config {
     pub dnssec: bool,
     #[serde(default = "default_true")]
     pub pqc: bool,
-    #[serde(default)]
+    #[serde(default = "default_pq_policy")]
     pub pq_policy: CryptoPolicy,
     #[serde(default)]
     pub ech_policy: CryptoPolicy,
@@ -292,6 +292,9 @@ fn default_true() -> bool {
 }
 fn default_upstream() -> String {
     "quad9".to_string()
+}
+fn default_pq_policy() -> CryptoPolicy {
+    CryptoPolicy::Require
 }
 
 impl Default for Config {
@@ -1123,7 +1126,10 @@ impl Config {
     /// Validates tunable ranges to prevent DoS / BPF map overflow / malformed state.
     pub fn validate(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         if self.pq_policy == CryptoPolicy::Require && !self.pqc {
-            return Err("pq_policy=require conflicts with pqc=false".into());
+            return Err(
+                "pq_policy=require needs PQ enabled: pass --pq-policy off/prefer or drop --pqc false"
+                    .into(),
+            );
         }
         if self.ech_policy == CryptoPolicy::Require && !self.doh_enabled {
             return Err("ech_policy=require conflicts with doh_enabled=false".into());
@@ -1516,6 +1522,30 @@ mod tests {
         let cfg = Config::default();
         assert_eq!(cfg.pq_policy, CryptoPolicy::Require);
         assert!(cfg.validate().is_ok(), "hardened default must be valid");
+    }
+
+    #[test]
+    fn serde_default_matches_config_default_pq_policy() {
+        let parsed: Config = serde_json::from_str("{}").expect("empty config must parse");
+        let default = Config::default();
+        assert_eq!(parsed.pq_policy, default.pq_policy);
+        assert_eq!(parsed.ech_policy, default.ech_policy);
+    }
+
+    #[test]
+    fn pqc_false_with_default_policy_has_actionable_error() {
+        let mut cfg: Config = serde_json::from_str("{}").expect("empty config must parse");
+        cfg.pqc = false;
+        let result = cfg.validate();
+        assert!(
+            result.is_err(),
+            "require with pqc=false must not validate silently"
+        );
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("pass --pq-policy off/prefer or drop --pqc false"),
+            "unhelpful error: {err}"
+        );
     }
 
     #[test]

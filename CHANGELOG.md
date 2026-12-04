@@ -63,8 +63,10 @@
   (`--pq-policy`, `--ech-policy`) and fail-closed validation. `require` maps PQ
   to a PQ-only key-exchange offer and refuses an upstream without ECH config.
 - `albus run` summary now shows the effective PQ/ECH policies.
-- PQ policy now defaults to `require`, so the default configuration offers no
-  classical-only key exchange; ECH still defaults to `prefer`.
+- PQ policy now defaults to `require` both with and without a config file, so
+  the default configuration offers no classical-only key exchange; ECH still
+  defaults to `prefer`. `--pqc false` with the default policy fails with an
+  actionable message instead of silently changing the security level.
 - Regression tests proved and fixed a PQ-policy reset during ECH upgrade and an
   ECH-require bypass for empty server names; docs now state the bootstrap limit
   of `require` (initial ECH config fetch/pre-upgrade queries are not covered).

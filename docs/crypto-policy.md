@@ -1,7 +1,10 @@
 # Crypto policy limits
 
 `--pq-policy` and `--ech-policy` accept `off`, `prefer` and `require`. The
-default is `require` for PQ and `prefer` for ECH.
+default is `require` for PQ and `prefer` for ECH, both for `Config::default()`
+and for a config file that omits the keys (`#[serde(default = "default_pq_policy")]`).
+`--pqc false` with the default policy is rejected with an actionable message:
+pass `--pq-policy off|prefer` or drop `--pqc false`.
 
 - `pq-policy require` builds DoH TLS clients that offer only non-classical
   key-exchange groups, so there is no classical-only fallback. This includes

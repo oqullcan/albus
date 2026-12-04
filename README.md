@@ -67,7 +67,9 @@ per-directive systemd checks are in
 `--pq-policy require` offers only post-quantum key exchange and refuses a
 classical downgrade; `--ech-policy require` refuses an upstream with no ECH
 config instead of sending plaintext SNI. `pq-policy` defaults to `require`
-(hardened default); `ech-policy` defaults to `prefer`. `require`
+both with and without a config file; `ech-policy` defaults to `prefer`.
+Disabling PQ with `--pqc false` therefore needs `--pq-policy off|prefer` too.
+`require`
 does not cover the initial ECH config fetch or queries before the ECH upgrade
 completes — see [docs/crypto-policy.md](docs/crypto-policy.md).
 
